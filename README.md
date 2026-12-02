@@ -161,6 +161,29 @@ Restart the agent:
 sudo auditready-restart
 ```
 
+### Install from Thruster / Sebrus Apps
+
+Thruster can install the client agent and enroll it automatically. The agent
+receives a short-lived ticket, exchanges it through Sebrus Apps for a normal
+AuditReady token, writes its own config, and registers a **per-user**
+client-mode service (no admin rights):
+
+- macOS: `~/Library/LaunchAgents/com.auditready.client.plist`
+- Windows: current-user `AuditReady-Client` logon task
+- Linux: `~/.config/systemd/user/auditready-client.service`
+
+The relevant agent commands are:
+
+```bash
+auditready enroll --config <path/appsettings.json> --enrollment <path/enrollment.json>
+auditready service install --config <path/appsettings.json> --enrollment <path/enrollment.json>
+auditready service uninstall|start|stop
+```
+
+`enrollment.json` contains only the Sebrus URL, a 15-minute ticket, the app
+name and a machine id. It is deleted after a successful exchange. Raw tokens
+are written `0600` into `appsettings.json` and are never logged.
+
 ### Build from source
 
 Requires a stable Rust toolchain (see `rust-toolchain.toml`):
@@ -212,6 +235,9 @@ Every period it reports:
 
 - Which files under the user's home directory changed, plus per-folder write
   counts (which folders are being written to and how often).
+- Which files were deleted or renamed/moved since the previous report
+  (detected by diffing against the previous scan; the first report after
+  startup is a baseline and lists none).
 - Which processes are running at report time (name, pid, CPU, memory).
 - Every clipboard **copy** (with the source program) and **paste** (with the
   destination program), with size.
@@ -227,7 +253,6 @@ Configuration (`appsettings.json`, all optional):
   "client": {
     "report_interval_seconds": 300,
     "clipboard_content_threshold_bytes": 51200,
-    "clipboard_content_max_bytes": 102400,
     "scan_root": null,
     "excluded_dirs": ["node_modules", ".git"]
   }
@@ -293,10 +318,23 @@ fallback.
 The `restart-windows.ps1` and `restart-macos.sh` helpers also restart the
 client task/agent when it is installed.
 
-**Privacy note:** clipboard content only leaves the machine for events at or
-above `clipboard_content_threshold_bytes` (default 50 KB), truncated to
-`clipboard_content_max_bytes` (default 100 KB). Smaller copies and pastes are
-reported as metadata (time, program, size, sensitive-data flags) only.
+**Unsent reports are kept on disk.** Every client report is written to a
+per-user outbox first (`%LOCALAPPDATA%\AuditReady\outbox` on Windows,
+`~/Library/Application Support/AuditReady/outbox` on macOS; override the base
+with `AUDITREADY_STATE_DIR`) and deleted only after the server accepts it.
+Reports survive failed posts, restarts and reboots, and are delivered oldest
+first on the next cycle. The queue keeps at most 1000 reports / 100 MB / 7
+days. A report the server refuses permanently (HTTP 400/413/422) is dropped
+instead of blocking the queue; 401/403/404/5xx and network errors are retried.
+
+**Patch jobs and elevation.** Installing OS updates needs an elevated process,
+so a client-mode instance that is not elevated (the per-user logon task) does
+not poll for patch jobs; the privileged agent instance owns the job queue.
+
+**Privacy note:** clipboard text never leaves the machine. Events at or above
+`clipboard_content_threshold_bytes` (default 50 KB) are flagged `large`; every
+event is reported as metadata only (time, program, size, `large`,
+masked sensitive-data flags).
 
 ### Tray icon, dashboard, and connection alerts (Windows and macOS)
 

@@ -37,6 +37,8 @@ pub fn run(
 #[cfg(any(target_os = "macos", windows))]
 mod dashboard;
 #[cfg(any(target_os = "macos", windows))]
+mod document;
+#[cfg(any(target_os = "macos", windows))]
 mod icon;
 #[cfg(any(target_os = "macos", windows))]
 mod theme;

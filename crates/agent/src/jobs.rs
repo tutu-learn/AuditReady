@@ -31,7 +31,6 @@ const SUMMARY_CAP: usize = 1000;
 /// (e.g. it was cancelled), verify and close the job anyway.
 const REBOOT_STALL: Duration = Duration::from_secs(900);
 
-
 // ── Wire types ──────────────────────────────────────────────────────────────
 
 /// A patch job as returned by the poll endpoint.
@@ -112,7 +111,14 @@ impl State {
         }
     }
 
-    fn record_completed(&mut self, name: &str, status: &str, result: &str, error: &str, output: &str) {
+    fn record_completed(
+        &mut self,
+        name: &str,
+        status: &str,
+        result: &str,
+        error: &str,
+        output: &str,
+    ) {
         self.completed.retain(|c| c.name != name);
         self.completed.push(CompletedJob {
             name: name.to_string(),
@@ -199,8 +205,7 @@ impl Client {
         let body = serde_json::to_string(&serde_json::json!({ "limit": 10 }))?;
         let resp = self.request("agent/poll").send_string(&body)?;
         let text = resp.into_string().context("poll response not UTF-8")?;
-        let parsed: PollResponse =
-            serde_json::from_str(&text).context("invalid poll response")?;
+        let parsed: PollResponse = serde_json::from_str(&text).context("invalid poll response")?;
         Ok(parsed.jobs)
     }
 
@@ -369,7 +374,10 @@ fn handle_job(client: &Client, state: &mut State, state_path: &PathBuf, job: Job
     // At-least-once dedup: already finished → just re-report the terminal
     // status (idempotent on the server), never reinstall.
     if let Some(done) = state.completed_job(&job.name).cloned() {
-        tracing::info!("job {} re-delivered after completion; re-reporting", job.name);
+        tracing::info!(
+            "job {} re-delivered after completion; re-reporting",
+            job.name
+        );
         if let Err(e) = client.terminal(
             &done.name,
             &done.status,
@@ -439,7 +447,16 @@ fn execute_job(client: &Client, state: &mut State, state_path: &PathBuf, job: Jo
     };
 
     if let Err(e) = install {
-        finish(client, state, state_path, &job, "Failed", "", &format!("{:#}", e), None);
+        finish(
+            client,
+            state,
+            state_path,
+            &job,
+            "Failed",
+            "",
+            &format!("{:#}", e),
+            None,
+        );
         return;
     }
     client.progress(&job.name, 70);
@@ -475,15 +492,28 @@ fn execute_job(client: &Client, state: &mut State, state_path: &PathBuf, job: Jo
 
     client.progress(&job.name, 90);
     match verify_outcome(&job) {
-        Ok(summary) => finish(client, state, state_path, &job, "Success", &summary, "", None),
-        Err(e) => finish(client, state, state_path, &job, "Failed", "", &format!("{:#}", e), None),
+        Ok(summary) => finish(
+            client, state, state_path, &job, "Success", &summary, "", None,
+        ),
+        Err(e) => finish(
+            client,
+            state,
+            state_path,
+            &job,
+            "Failed",
+            "",
+            &format!("{:#}", e),
+            None,
+        ),
     }
 }
 
 /// After a reboot (or a stalled reboot): verify the outcome and close the job.
 fn finalize_after_reboot(client: &Client, state: &mut State, state_path: &PathBuf, job: &Job) {
     match verify_outcome(job) {
-        Ok(summary) => finish(client, state, state_path, job, "Success", &summary, "", None),
+        Ok(summary) => finish(
+            client, state, state_path, job, "Success", &summary, "", None,
+        ),
         Err(e) => finish(
             client,
             state,
@@ -684,24 +714,20 @@ mod exec {
             bail!("Package Update job has no package name");
         }
         match package_manager()? {
-            Pm::Apt => {
-                Command::new("apt-get")
-                    .args(["install", "--only-upgrade", "-y", package])
-                    .env("DEBIAN_FRONTEND", "noninteractive")
-                    .stdin(Stdio::null())
-                    .output()
-                    .context("failed to run apt-get")
-                    .and_then(|out| {
-                        if out.status.success() {
-                            Ok(())
-                        } else {
-                            bail!("apt-get failed: {}", summarize(&out.stderr))
-                        }
-                    })
-            }
-            Pm::Dnf => {
-                run_checked("dnf", &["upgrade", "-y", package]).map(|_| ())
-            }
+            Pm::Apt => Command::new("apt-get")
+                .args(["install", "--only-upgrade", "-y", package])
+                .env("DEBIAN_FRONTEND", "noninteractive")
+                .stdin(Stdio::null())
+                .output()
+                .context("failed to run apt-get")
+                .and_then(|out| {
+                    if out.status.success() {
+                        Ok(())
+                    } else {
+                        bail!("apt-get failed: {}", summarize(&out.stderr))
+                    }
+                }),
+            Pm::Dnf => run_checked("dnf", &["upgrade", "-y", package]).map(|_| ()),
         }
     }
 
@@ -794,8 +820,15 @@ mod exec {
     }
 
     pub fn trigger_reboot() -> anyhow::Result<()> {
-        run_checked("shutdown", &["-r", "+1", "AuditReady: reboot to finish update installation"])
-            .map(|_| ())
+        run_checked(
+            "shutdown",
+            &[
+                "-r",
+                "+1",
+                "AuditReady: reboot to finish update installation",
+            ],
+        )
+        .map(|_| ())
     }
 }
 
@@ -868,14 +901,21 @@ mod exec {
     }
 
     pub fn trigger_reboot() -> anyhow::Result<()> {
-        run_checked("shutdown", &["-r", "+1", "AuditReady: reboot to finish update installation"])
-            .map(|_| ())
+        run_checked(
+            "shutdown",
+            &[
+                "-r",
+                "+1",
+                "AuditReady: reboot to finish update installation",
+            ],
+        )
+        .map(|_| ())
     }
 }
 
 #[cfg(windows)]
 mod exec {
-    use super::{bail, run_checked, summarize, Context};
+    use super::{bail, run_checked, Context};
     use crate::cmd::CommandExtNoWindow;
     use std::process::{Command, Stdio};
 
@@ -916,79 +956,13 @@ mod exec {
         }
     }
 
-    /// Install one KB. Prefers PSWindowsUpdate's Install-WindowsUpdate when
-    /// the module is present; otherwise drives WUA via COM. The KB arrives as
-    /// an argv element ($args[0]), never interpolated into the script.
-    /// Idempotent: a KB that is already installed (e.g. Windows updated in
-    /// the background) exits 0, so the job finishes Success, not Failed
-    /// (agent contract: already-installed is Done).
-    const WUA_INSTALL_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-$kb = $args[0] -replace '^KB', ''
-if (Get-Module -ListAvailable -Name PSWindowsUpdate) {
-    Import-Module PSWindowsUpdate
-    Install-WindowsUpdate -KBArticleID $kb -AcceptAll -IgnoreReboot
-    exit 0
-}
-$session = New-Object -ComObject Microsoft.Update.Session
-$searcher = $session.CreateUpdateSearcher()
-$result = $searcher.Search("IsInstalled=0 and Type='Software'")
-$toInstall = New-Object -ComObject Microsoft.Update.UpdateColl
-foreach ($u in $result.Updates) {
-    foreach ($id in $u.KBArticleIDs) {
-        if ("$id" -eq "$kb") { [void]$toInstall.Add($u) }
-    }
-}
-if ($toInstall.Count -eq 0) {
-    if (Get-HotFix -Id "KB$kb" -ErrorAction SilentlyContinue) { exit 0 }
-    # Not offered anymore usually means Windows already installed it in the
-    # background — that is success, not failure (contract: report Done, not
-    # Failed). Get-HotFix only covers CBS, so also search WUA's installed
-    # history before giving up.
-    $installed = $session.CreateUpdateSearcher().Search("IsInstalled=1 and Type='Software'")
-    foreach ($u in $installed.Updates) {
-        foreach ($id in $u.KBArticleIDs) {
-            if ("$id" -eq "$kb") { exit 0 }
-        }
-    }
-    if ($kb -eq '2267602') {
-        # Defender Security Intelligence updates ship through Defender's own
-        # channel, not CBS: they never appear in Get-HotFix, and once Defender
-        # has self-updated, WUA stops offering them. Trigger a signature
-        # update directly and accept fresh signatures as success.
-        $mpcmd = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
-        if (Test-Path $mpcmd) { & $mpcmd -SignatureUpdate | Out-Null }
-        $mp = Get-MpComputerStatus
-        if ($mp.AntivirusSignatureLastUpdated -and $mp.AntivirusSignatureLastUpdated -gt (Get-Date).AddDays(-2)) { exit 0 }
-        Write-Error "Defender signature update failed (last updated $($mp.AntivirusSignatureLastUpdated))"
-        exit 1
-    }
-    Write-Error "update KB$kb not found"
-    exit 1
-}
-$downloader = $session.CreateUpdateDownloader()
-$downloader.Updates = $toInstall
-[void]$downloader.Download()
-$installer = $session.CreateUpdateInstaller()
-$installer.Updates = $toInstall
-$r = $installer.Install()
-if ($r.ResultCode -eq 2) { exit 0 } else { Write-Error "install result code $($r.ResultCode), hresult $($r.HResult)"; exit 1 }
-"#;
-
+    /// Install one KB through the native Windows Update Agent API (see
+    /// `crate::wua`), not PowerShell. Idempotent: a KB that Windows already
+    /// installed in the background counts as success.
     pub fn os_update_one(id: &str) -> anyhow::Result<()> {
-        run_checked(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                WUA_INSTALL_SCRIPT,
-                id,
-            ],
-        )
-        .map(|_| ())
+        crate::wua::install_kb(id).map(|outcome| {
+            tracing::info!("Windows update {}: {:?}", id, outcome);
+        })
     }
 
     pub fn verify_package(
@@ -998,7 +972,13 @@ if ($r.ResultCode -eq 2) { exit 0 } else { Write-Error "install result code $($r
     ) -> anyhow::Result<String> {
         if command_exists("winget") {
             let out = Command::new("winget")
-                .args(["list", "--id", package, "--exact", "--accept-source-agreements"])
+                .args([
+                    "list",
+                    "--id",
+                    package,
+                    "--exact",
+                    "--accept-source-agreements",
+                ])
                 .stdin(Stdio::null())
                 .no_window()
                 .output()
@@ -1035,49 +1015,14 @@ if ($r.ResultCode -eq 2) { exit 0 } else { Write-Error "install result code $($r
         bail!("no supported package manager (winget or choco) found")
     }
 
-    /// Verify a KB is installed: Get-HotFix first, then a WUA installed-search.
-    /// Defender Security Intelligence updates (KB2267602) bypass CBS entirely,
-    /// so for those any present Defender signature counts as installed.
-    const WUA_VERIFY_SCRIPT: &str = r#"
-$kb = $args[0] -replace '^KB', ''
-if (Get-HotFix -Id "KB$kb" -ErrorAction SilentlyContinue) { exit 0 }
-if ($kb -eq '2267602') {
-    $mp = Get-MpComputerStatus
-    if ($mp.AntivirusSignatureLastUpdated) { exit 0 }
-    exit 1
-}
-$session = New-Object -ComObject Microsoft.Update.Session
-$result = $session.CreateUpdateSearcher().Search("IsInstalled=1 and Type='Software'")
-foreach ($u in $result.Updates) {
-    foreach ($id in $u.KBArticleIDs) {
-        if ("$id" -eq "$kb") { exit 0 }
-    }
-}
-exit 1
-"#;
-
+    /// Verify every KB is installed according to WUA's installed-update
+    /// search (Defender signature updates are checked by refreshing them).
     pub fn verify_os_updates(ids: &[String]) -> anyhow::Result<String> {
         for id in ids {
-            let out = Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-Command",
-                    WUA_VERIFY_SCRIPT,
-                    id,
-                ])
-                .stdin(Stdio::null())
-                .no_window()
-                .output()
-                .context("failed to run KB verification")?;
-            if !out.status.success() {
-                bail!(
-                    "{} not installed after update: {}",
-                    id,
-                    summarize(&out.stderr)
-                );
+            if !crate::wua::is_kb_installed(id)
+                .with_context(|| format!("could not verify {}", id))?
+            {
+                bail!("{} not installed after update", id);
             }
         }
         Ok(format!("installed updates: {}", ids.join(", ")))
@@ -1086,7 +1031,13 @@ exit 1
     pub fn trigger_reboot() -> anyhow::Result<()> {
         run_checked(
             "shutdown",
-            &["/r", "/t", "30", "/c", "AuditReady: reboot to finish update installation"],
+            &[
+                "/r",
+                "/t",
+                "30",
+                "/c",
+                "AuditReady: reboot to finish update installation",
+            ],
         )
         .map(|_| ())
     }
@@ -1258,7 +1209,8 @@ mod tests {
         });
         state.record_completed("patch-0", "Success", "openssl 3.0.0 -> 3.0.2", "", "");
 
-        let dir = std::env::temp_dir().join(format!("auditready-state-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("auditready-state-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("patch-state.json");
         state.save(&path);

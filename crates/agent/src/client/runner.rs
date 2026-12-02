@@ -1,6 +1,7 @@
 use super::alerts;
 use super::clipboard::{self, EventKind};
 use super::mouse;
+use super::outbox::{FlushResult, Outbox, SendResult};
 use super::report::{self, ClientReport, ClipboardEventReport};
 use super::stats::SharedStats;
 use super::{file_scan, sensitive};
@@ -35,6 +36,13 @@ pub fn run(
         tracing::warn!("client mode: no scan_root configured and no home directory found");
     }
 
+    // Remembers the previous file snapshot so deletions and renames can be
+    // detected between reports.
+    let mut scanner = file_scan::FileScanner::new();
+    // Reports not yet accepted by the server live on disk, so they survive
+    // failed posts, restarts and reboots.
+    let outbox = Outbox::open();
+    tracing::info!("client report outbox: {}", outbox.dir().display());
     let mut watermark = SystemTime::now();
     let mut period_start = Utc::now();
 
@@ -55,14 +63,9 @@ pub fn run(
             if event.kind == EventKind::Copy {
                 total_copy_bytes += event.size_bytes;
             }
-            // Content only leaves the machine at or above the size threshold.
-            let content = if event.size_bytes >= settings.clipboard_content_threshold_bytes {
-                event
-                    .text
-                    .map(|t| truncate_utf8(&t, settings.clipboard_content_max_bytes as usize))
-            } else {
-                None
-            };
+            // Clipboard text never leaves the machine: large events are only
+            // flagged by size.
+            let large = event.size_bytes >= settings.clipboard_content_threshold_bytes;
             clipboard_events.push(ClipboardEventReport {
                 ts: event.ts,
                 kind: match event.kind {
@@ -72,15 +75,20 @@ pub fn run(
                 app: event.app,
                 size_bytes: event.size_bytes,
                 sensitive: findings,
-                content,
+                large,
             });
         }
 
         // Files changed since the last report, plus per-folder write counts
         // aggregated over the full scan (not clipped by the file-list cap).
-        let (changed_files, folder_writes) = scan_root
+        let file_scan::ScanResult {
+            changed: changed_files,
+            folder_writes,
+            deleted: deleted_files,
+            renamed: renamed_files,
+        } = scan_root
             .as_deref()
-            .map(|root| file_scan::scan(root, watermark, &settings.excluded_dirs))
+            .map(|root| scanner.scan(root, watermark, &settings.excluded_dirs))
             .unwrap_or_default();
         watermark = SystemTime::now();
 
@@ -95,6 +103,8 @@ pub fn run(
             period_end,
             disks: crate::collector::disks(),
             changed_files,
+            deleted_files,
+            renamed_files,
             clipboard_events,
             running_processes: crate::process_monitor::running_list(),
             folder_writes,
@@ -103,15 +113,62 @@ pub fn run(
             // Swap to 0 so each report carries only this period's count.
             mouse_event_count,
         };
+
+        let next_report_at =
+            Utc::now() + chrono::Duration::seconds(settings.report_interval_seconds as i64);
+
+        // Persist first, then deliver the whole backlog oldest-first: the
+        // sources above were already drained, so this is the only copy of the
+        // period. It is deleted from disk only once the server accepts it.
+        let flush = match serde_json::to_string(&payload) {
+            Ok(body) => {
+                let send = |b: &str| report::post_body(&endpoint, Some(token), b);
+                match outbox.enqueue(&body) {
+                    Ok(_) => outbox.flush(send),
+                    Err(e) => {
+                        // Disk unavailable: deliver directly; on failure this
+                        // period cannot be recovered.
+                        tracing::warn!("client outbox unavailable ({}); sending directly", e);
+                        match send(&body) {
+                            SendResult::Sent => FlushResult::default(),
+                            SendResult::Rejected(r) => {
+                                tracing::warn!("client report rejected: {}", r);
+                                FlushResult::default()
+                            }
+                            SendResult::Retry(r) => {
+                                tracing::error!(
+                                    "client report lost (no outbox, send failed): {}",
+                                    r
+                                );
+                                FlushResult {
+                                    error: Some(r),
+                                    ..FlushResult::default()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::error!("could not serialize client report: {}", e);
+                FlushResult {
+                    error: Some(format!("serialize: {}", e)),
+                    ..FlushResult::default()
+                }
+            }
+        };
         period_start = period_end;
 
-        let next_report_at = Utc::now()
-            + chrono::Duration::seconds(settings.report_interval_seconds as i64);
-        match report::post(&endpoint, Some(token), &payload) {
-            Ok(()) => {
+        match flush.error {
+            None => {
                 println!(
-                    "[{}] Client report posted",
-                    Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
+                    "[{}] Client report posted{}",
+                    Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
+                    if flush.sent > 1 {
+                        format!(" (+{} queued from earlier)", flush.sent - 1)
+                    } else {
+                        String::new()
+                    }
                 );
                 let alert = super::stats::record_client_report(
                     &stats,
@@ -123,13 +180,14 @@ pub fn run(
                 );
                 alerts::fire(alert);
             }
-            Err(e) => {
+            Some(e) => {
                 eprintln!(
-                    "[{}] Client report failed: {}",
+                    "[{}] Client report failed: {} ({} report(s) kept on disk for retry)",
                     Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
-                    e
+                    e,
+                    flush.remaining
                 );
-                alerts::fire(super::stats::record_failure(&stats, e.to_string()));
+                alerts::fire(super::stats::record_failure(&stats, e));
             }
         }
 
@@ -164,15 +222,4 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unknown".to_string())
         .trim()
         .to_string()
-}
-
-fn truncate_utf8(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        return s.to_string();
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
 }

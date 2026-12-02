@@ -6,6 +6,7 @@ use iced::{Element, Length, Subscription, Task};
 use std::time::Duration;
 
 use crate::client::actions::{HistoryAction, PendingAction, SharedActions};
+use crate::client::frontend::document::{self, Document, Loaded};
 use crate::client::frontend::{theme, tray};
 use crate::client::stats::{self, ClientStats, SharedStats};
 
@@ -27,6 +28,30 @@ pub enum Message {
     SwitchTab(Tab),
     ActionButtonPressed(usize, usize),
     ActionReported(String, Result<(), String>),
+    /// Policy document finished downloading/rendering for the named action.
+    DocLoaded(String, Result<Loaded, String>),
+    /// Vertical scroll position of the document viewer (0.0..=1.0).
+    DocScrolled(f32),
+    RetryDoc,
+}
+
+/// State of the policy document attached to the front pending action.
+enum DocState {
+    None,
+    Loading,
+    Ready(Document),
+    Failed(String),
+}
+
+/// `payload.document_url` of an action, if it has one.
+fn document_url(action: &PendingAction) -> Option<String> {
+    action
+        .item
+        .payload
+        .get("document_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub struct State {
@@ -43,6 +68,9 @@ pub struct State {
     reporting: Option<String>,
     last_action_count: usize,
     current_tab: Tab,
+    doc_name: Option<String>,
+    doc: DocState,
+    doc_read: bool,
 }
 
 /// Blocks the calling thread until the user quits from the tray menu.
@@ -53,7 +81,14 @@ pub fn run(
     token: String,
 ) -> iced::Result {
     iced::daemon(
-        move || boot(stats.clone(), actions.clone(), domain.clone(), token.clone()),
+        move || {
+            boot(
+                stats.clone(),
+                actions.clone(),
+                domain.clone(),
+                token.clone(),
+            )
+        },
         update,
         view,
     )
@@ -69,6 +104,7 @@ fn boot(
     domain: String,
     token: String,
 ) -> (State, Task<Message>) {
+    theme::refresh();
     let tray_handles = tray::build("AuditReady — running, connected");
 
     let state = State {
@@ -85,8 +121,17 @@ fn boot(
         reporting: None,
         last_action_count: 0,
         current_tab: Tab::Pending,
+        doc_name: None,
+        doc: DocState::None,
+        doc_read: false,
     };
-    (state, Task::none())
+    // Demo mode (`--demo-dashboard`): show the window immediately.
+    let startup = if std::env::var_os("AUDITREADY_DEMO").is_some() {
+        Task::done(Message::OpenDashboard)
+    } else {
+        Task::none()
+    };
+    (state, startup)
 }
 
 fn update(state: &mut State, message: Message) -> Task<Message> {
@@ -118,6 +163,41 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.scheduled_actions = action_state.scheduled;
             state.history_actions = action_state.history;
 
+            // Start downloading the policy document of the front action (once
+            // per action); drop any stale document when it's gone.
+            let mut doc_task = Task::none();
+            match state
+                .pending_actions
+                .first()
+                .map(|a| (a.item.name.clone(), document_url(a)))
+            {
+                Some((name, Some(url))) if state.doc_name.as_deref() != Some(name.as_str()) => {
+                    state.doc_name = Some(name.clone());
+                    state.doc = DocState::Loading;
+                    state.doc_read = false;
+                    let (domain, token) = (state.domain.clone(), state.token.clone());
+                    doc_task = Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                document::fetch(&domain, &token, &url)
+                            })
+                            .await
+                            .map_err(|e| e.to_string())
+                            .and_then(|r| r)
+                        },
+                        move |res| Message::DocLoaded(name.clone(), res),
+                    );
+                }
+                Some((_, Some(_))) => {}
+                _ => {
+                    if state.doc_name.is_some() {
+                        state.doc_name = None;
+                        state.doc = DocState::None;
+                        state.doc_read = false;
+                    }
+                }
+            }
+
             // Force a native modal alert when new pending actions arrive, then
             // bring the dashboard to the front. This mirrors the
             // connection-lost/restored alerts and shows above other apps even
@@ -130,25 +210,53 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                     // at the same time, so a window pops up immediately and the
                     // dialog sits on top of it.
                     return Task::batch([
+                        doc_task,
                         Task::done(Message::OpenDashboard),
                         Task::perform(action_alert(title), |_| Message::NoOp),
                     ]);
                 }
-                return Task::done(Message::OpenDashboard);
+                return Task::batch([doc_task, Task::done(Message::OpenDashboard)]);
             }
             state.last_action_count = new_count;
 
-            Task::none()
+            doc_task
         }
         Message::NoOp => Task::none(),
+        Message::DocLoaded(name, result) => {
+            // Ignore results for an action that is no longer in front.
+            if state.doc_name.as_deref() == Some(name.as_str()) {
+                match result {
+                    Ok(loaded) => {
+                        let doc = Document::from_loaded(loaded);
+                        state.doc_read = doc.fits_without_scrolling();
+                        state.doc = DocState::Ready(doc);
+                    }
+                    Err(e) => {
+                        tracing::warn!("failed to load document for {}: {}", name, e);
+                        state.doc = DocState::Failed(e);
+                    }
+                }
+            }
+            Task::none()
+        }
+        Message::DocScrolled(y) => {
+            if y >= 0.98 {
+                state.doc_read = true;
+            }
+            Task::none()
+        }
+        Message::RetryDoc => {
+            // Forget the name so the next tick re-downloads.
+            state.doc_name = None;
+            state.doc = DocState::None;
+            Task::none()
+        }
         Message::OpenDashboard => {
+            theme::refresh();
             if let Some(id) = state.dashboard {
                 // Dashboard already exists: restore it if minimized and bring it
                 // forward so the user sees the pending action immediately.
-                return Task::batch([
-                    window::minimize(id, false),
-                    window::gain_focus(id),
-                ]);
+                return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
             }
             let (id, open) = window::open(window::Settings {
                 size: iced::Size::new(480.0, 640.0),
@@ -188,7 +296,11 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 async move {
                     let result = tokio::task::spawn_blocking(move || {
                         crate::client::actions::execute_and_report(
-                            &domain, &token, actions, &action.item, &button,
+                            &domain,
+                            &token,
+                            actions,
+                            &action.item,
+                            &button,
                         )
                     })
                     .await;
@@ -225,6 +337,9 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
     // accessible once all pending actions are cleared or via the history view
     // when no actions are pending.
     if let Some(action) = state.pending_actions.first() {
+        if document_url(action).is_some() {
+            return document_popup(action, 0, state);
+        }
         return action_popup(action, 0, &state.reporting);
     }
 
@@ -241,22 +356,21 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
 
     let mut content = column![
         row![
-            text("AUDITREADY").size(18).font(theme::MONO).color(theme::CYAN),
-            text("::").size(18).font(theme::MONO).color(theme::DIM),
-            text("CLIENT").size(18).font(theme::MONO).color(theme::TEXT),
+            text("AuditReady").size(20).color(theme::CYAN()),
+            text("  Client").size(20).color(theme::DIM()),
         ],
         status_chip(s.connected),
-        meta_row("LAST REPORT", last_report),
-        meta_row("NEXT REPORT", next_report),
+        meta_row("Last report", last_report),
+        meta_row("Next report", next_report),
     ]
     .spacing(10);
 
     if let Some(err) = &s.last_error {
         content = content.push(
-            text(format!("LAST ERROR  {}", err))
+            text(format!("Last error: {}", err))
                 .size(11)
                 .font(theme::MONO)
-                .color(theme::RED),
+                .color(theme::RED()),
         );
     }
 
@@ -264,18 +378,22 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
         .push(section("Activity — since start"))
         .push(
             row![
-                stat_tile("Clipboard events", s.clipboard_events, theme::CYAN),
-                stat_tile("Mouse events", s.mouse_events, theme::CYAN),
+                stat_tile("Clipboard events", s.clipboard_events, theme::CYAN()),
+                stat_tile("Mouse events", s.mouse_events, theme::CYAN()),
             ]
             .spacing(10),
         )
         .push(
             row![
-                stat_tile("Files scanned", s.files_scanned, theme::CYAN),
+                stat_tile("Files scanned", s.files_scanned, theme::CYAN()),
                 stat_tile(
                     "Sensitive hits",
                     s.sensitive_hits,
-                    if s.sensitive_hits > 0 { theme::RED } else { theme::CYAN },
+                    if s.sensitive_hits > 0 {
+                        theme::RED()
+                    } else {
+                        theme::CYAN()
+                    },
                 ),
             ]
             .spacing(10),
@@ -283,13 +401,17 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
         .push(section("Processes / network — latest"))
         .push(
             row![
-                stat_tile("Processes", s.total_processes as u64, theme::CYAN),
+                stat_tile("Processes", s.total_processes as u64, theme::CYAN()),
                 stat_tile(
                     "Flagged",
                     s.flagged_processes as u64,
-                    if s.flagged_processes > 0 { theme::RED } else { theme::CYAN },
+                    if s.flagged_processes > 0 {
+                        theme::RED()
+                    } else {
+                        theme::CYAN()
+                    },
                 ),
-                stat_tile("Connections", s.network_connections as u64, theme::CYAN),
+                stat_tile("Connections", s.network_connections as u64, theme::CYAN()),
             ]
             .spacing(10),
         );
@@ -354,7 +476,7 @@ fn empty_pending() -> Element<'static, Message> {
         text("No pending actions")
             .size(11)
             .font(theme::MONO)
-            .color(theme::DIM),
+            .color(theme::DIM()),
     )
     .padding(20)
     .center_x(Length::Fill)
@@ -366,7 +488,7 @@ fn empty_history() -> Element<'static, Message> {
         text("No completed actions yet")
             .size(11)
             .font(theme::MONO)
-            .color(theme::DIM),
+            .color(theme::DIM()),
     )
     .padding(20)
     .center_x(Length::Fill)
@@ -378,7 +500,7 @@ fn empty_scheduled() -> Element<'static, Message> {
         text("No scheduled actions")
             .size(11)
             .font(theme::MONO)
-            .color(theme::DIM),
+            .color(theme::DIM()),
     )
     .padding(20)
     .center_x(Length::Fill)
@@ -401,16 +523,22 @@ fn scheduled_card(action: &PendingAction) -> Element<'_, Message> {
 
     container(
         column![
-            text(&action.item.title).size(13).font(theme::MONO).color(theme::TEXT),
+            text(&action.item.title)
+                .size(13)
+                .font(theme::MONO)
+                .color(theme::TEXT()),
             text(format!("Type: {}", action.item.action_type))
                 .size(11)
                 .font(theme::MONO)
-                .color(theme::DIM),
+                .color(theme::DIM()),
             text(format!("Payload: {}", payload_short))
                 .size(11)
                 .font(theme::MONO)
-                .color(theme::DIM),
-            text(due_text).size(11).font(theme::MONO).color(theme::AMBER),
+                .color(theme::DIM()),
+            text(due_text)
+                .size(11)
+                .font(theme::MONO)
+                .color(theme::AMBER()),
         ]
         .spacing(6),
     )
@@ -422,9 +550,9 @@ fn scheduled_card(action: &PendingAction) -> Element<'_, Message> {
 
 fn tab_button<'a>(label: &'a str, tab: Tab, active: &'a Tab) -> Element<'a, Message> {
     let color = if active == &tab {
-        theme::CYAN
+        theme::CYAN()
     } else {
-        theme::DIM
+        theme::DIM()
     };
     button(text(label).size(12).font(theme::MONO).color(color))
         .style(theme::button_style)
@@ -450,15 +578,18 @@ fn action_card<'a>(
     };
 
     let mut card = column![
-        text(&action.item.title).size(13).font(theme::MONO).color(theme::TEXT),
+        text(&action.item.title)
+            .size(13)
+            .font(theme::MONO)
+            .color(theme::TEXT()),
         text(format!("Type: {}", action.item.action_type))
             .size(11)
             .font(theme::MONO)
-            .color(theme::DIM),
+            .color(theme::DIM()),
         text(format!("Payload: {}", payload_short))
             .size(11)
             .font(theme::MONO)
-            .color(theme::DIM),
+            .color(theme::DIM()),
     ]
     .spacing(6);
 
@@ -467,7 +598,7 @@ fn action_card<'a>(
             text("Reporting ...")
                 .size(11)
                 .font(theme::MONO)
-                .color(theme::AMBER),
+                .color(theme::AMBER()),
         );
     } else {
         let mut buttons = row![].spacing(8);
@@ -476,9 +607,9 @@ fn action_card<'a>(
                 text(&btn_info.label)
                     .size(11)
                     .font(theme::MONO)
-                    .color(theme::TEXT),
+                    .color(theme::BRAND_INK()),
             )
-            .style(theme::button_style)
+            .style(theme::primary_button_style)
             .on_press(Message::ActionButtonPressed(action_idx, b_idx));
             buttons = buttons.push(btn);
         }
@@ -547,18 +678,18 @@ fn action_popup<'a>(
     };
 
     let mut body = column![
-        text("ACTION REQUIRED")
+        text("Action required")
             .size(12)
             .font(theme::MONO)
-            .color(theme::AMBER),
+            .color(theme::AMBER()),
         text(&action.item.title)
             .size(22)
             .font(theme::MONO)
-            .color(theme::TEXT),
+            .color(theme::TEXT()),
         text(format!("Type: {}", action.item.action_type))
             .size(12)
             .font(theme::MONO)
-            .color(theme::DIM),
+            .color(theme::DIM()),
     ]
     .spacing(12)
     .align_x(iced::alignment::Horizontal::Center);
@@ -568,7 +699,7 @@ fn action_popup<'a>(
             text(format!("Payload: {}", payload_text))
                 .size(11)
                 .font(theme::MONO)
-                .color(theme::DIM),
+                .color(theme::DIM()),
         );
     }
 
@@ -577,7 +708,7 @@ fn action_popup<'a>(
             text(format!("Assigned to: {}", action.item.assigned_user))
                 .size(11)
                 .font(theme::MONO)
-                .color(theme::DIM),
+                .color(theme::DIM()),
         );
     }
 
@@ -586,7 +717,7 @@ fn action_popup<'a>(
             text("Reporting ...")
                 .size(13)
                 .font(theme::MONO)
-                .color(theme::AMBER),
+                .color(theme::AMBER()),
         );
     } else {
         let mut buttons = row![].spacing(12);
@@ -595,9 +726,9 @@ fn action_popup<'a>(
                 text(&btn_info.label)
                     .size(13)
                     .font(theme::MONO)
-                    .color(theme::TEXT),
+                    .color(theme::BRAND_INK()),
             )
-            .style(theme::button_style)
+            .style(theme::primary_button_style)
             .padding([10, 18])
             .on_press(Message::ActionButtonPressed(action_idx, b_idx));
             buttons = buttons.push(btn);
@@ -620,6 +751,83 @@ fn action_popup<'a>(
         .into()
 }
 
+/// Policy popup: header, scrollable PDF/Markdown viewer, then the action
+/// buttons. "accept" stays disabled until the user has scrolled to the end.
+fn document_popup<'a>(
+    action: &'a PendingAction,
+    action_idx: usize,
+    state: &'a State,
+) -> Element<'a, Message> {
+    let reporting = state.reporting.as_deref() == Some(action.item.name.as_str());
+
+    let header = column![
+        text("Action required").size(12).color(theme::AMBER()),
+        text(&action.item.title).size(20).color(theme::TEXT()),
+    ]
+    .spacing(4);
+
+    let viewer: Element<'a, Message> = match &state.doc {
+        DocState::Ready(doc) => doc.view(Message::DocScrolled, |_link| Message::NoOp),
+        DocState::Failed(err) => column![
+            text(format!("Could not load the document: {err}"))
+                .size(13)
+                .color(theme::RED()),
+            button(text("Retry").size(13).color(theme::TEXT()))
+                .style(theme::button_style)
+                .on_press(Message::RetryDoc),
+        ]
+        .spacing(10)
+        .into(),
+        _ => document::loading_view("Loading document…", theme::DIM()),
+    };
+    let viewer = container(viewer)
+        .style(theme::tile_style)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let ready = matches!(state.doc, DocState::Ready(_));
+    let footer: Element<'a, Message> = if reporting {
+        text("Reporting …").size(13).color(theme::AMBER()).into()
+    } else {
+        let mut buttons = row![].spacing(10);
+        for (b_idx, btn_info) in action.buttons.iter().enumerate() {
+            let gated = btn_info.command == "accept" && !(ready && state.doc_read);
+            let btn = button(text(&btn_info.label).size(13).color(if gated {
+                theme::DIM()
+            } else {
+                theme::BRAND_INK()
+            }))
+            .style(if gated {
+                theme::button_style
+            } else {
+                theme::primary_button_style
+            })
+            .padding([8, 16])
+            .on_press_maybe((!gated).then_some(Message::ActionButtonPressed(action_idx, b_idx)));
+            buttons = buttons.push(btn);
+        }
+        let hint = if ready && !state.doc_read {
+            "Scroll to the end of the document to enable Accept."
+        } else {
+            ""
+        };
+        column![buttons, text(hint).size(11).color(theme::DIM())]
+            .spacing(6)
+            .into()
+    };
+
+    container(
+        column![header, viewer, footer]
+            .spacing(12)
+            .height(Length::Fill),
+    )
+    .style(theme::root_style)
+    .padding(16)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
 fn history_card(action: &HistoryAction) -> Element<'_, Message> {
     let result_text = serde_json::to_string(&action.result).unwrap_or_else(|_| "{}".into());
     let result_short = if result_text.len() > 80 {
@@ -629,28 +837,33 @@ fn history_card(action: &HistoryAction) -> Element<'_, Message> {
     };
 
     let status_color = match action.status.as_str() {
-        "Failed" => theme::RED,
-        "Completed" => theme::GREEN,
-        _ => theme::AMBER,
+        "Failed" => theme::RED(),
+        "Completed" => theme::GREEN(),
+        _ => theme::AMBER(),
     };
 
     let mut card = column![
         text(&action.item.title)
             .size(13)
             .font(theme::MONO)
-            .color(theme::TEXT),
+            .color(theme::TEXT()),
         text(format!("Status: {}", action.status))
             .size(11)
             .font(theme::MONO)
             .color(status_color),
-        text(action.completed_at.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-            .size(11)
-            .font(theme::MONO)
-            .color(theme::DIM),
+        text(
+            action
+                .completed_at
+                .format("%Y-%m-%d %H:%M:%S UTC")
+                .to_string()
+        )
+        .size(11)
+        .font(theme::MONO)
+        .color(theme::DIM()),
         text(format!("Result: {}", result_short))
             .size(11)
             .font(theme::MONO)
-            .color(theme::DIM),
+            .color(theme::DIM()),
     ]
     .spacing(6);
 
@@ -659,7 +872,7 @@ fn history_card(action: &HistoryAction) -> Element<'_, Message> {
             text(format!("Error: {}", action.error_message))
                 .size(11)
                 .font(theme::MONO)
-                .color(theme::RED),
+                .color(theme::RED()),
         );
     }
 
@@ -673,9 +886,9 @@ fn history_card(action: &HistoryAction) -> Element<'_, Message> {
 /// Connection status rendered like the web dashboard's status chips.
 fn status_chip(connected: bool) -> Element<'static, Message> {
     let (label, color) = if connected {
-        ("● CONNECTED", theme::GREEN)
+        ("● Connected", theme::GREEN())
     } else {
-        ("● DISCONNECTED", theme::RED)
+        ("● Disconnected", theme::RED())
     };
     container(text(label).size(11).font(theme::MONO).color(color))
         .style(theme::chip_style(color))
@@ -688,26 +901,32 @@ fn meta_row(label: &'static str, value: String) -> Element<'static, Message> {
         text(label)
             .size(11)
             .font(theme::MONO)
-            .color(theme::DIM)
+            .color(theme::DIM())
             .width(Length::Fixed(110.0)),
-        text(value).size(11).font(theme::MONO).color(theme::TEXT),
+        text(value).size(11).font(theme::MONO).color(theme::TEXT()),
     ]
     .into()
 }
 
 fn section(title: &str) -> Element<'static, Message> {
-    text(title.to_uppercase())
-        .size(11)
+    text(title.to_string())
+        .size(13)
         .font(theme::MONO)
-        .color(theme::DIM)
+        .color(theme::DIM())
         .into()
 }
 
 fn stat_tile(label: &str, value: u64, accent: iced::Color) -> Element<'static, Message> {
     container(
         column![
-            text(value.to_string()).size(22).font(theme::MONO).color(accent),
-            text(label.to_uppercase()).size(10).font(theme::MONO).color(theme::DIM),
+            text(value.to_string())
+                .size(22)
+                .font(theme::MONO)
+                .color(accent),
+            text(label.to_string())
+                .size(12)
+                .font(theme::MONO)
+                .color(theme::DIM()),
         ]
         .spacing(4),
     )

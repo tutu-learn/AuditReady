@@ -116,6 +116,14 @@ instance (`--mode client`); the first report goes out immediately at startup.
     { "path": "C:\\Users\\johann\\Documents\\report.docx", "size_bytes": 48211, "modified_at": "2026-08-24T08:05:12Z" }
   ],
 
+  "deleted_files": [
+    { "path": "C:\\Users\\johann\\Documents\\old.docx", "size_bytes": 1024, "last_modified_at": "2026-08-23T17:00:00Z", "detected_at": "2026-08-24T08:30:00Z" }
+  ],
+
+  "renamed_files": [
+    { "old_path": "C:\\Users\\johann\\Documents\\a.docx", "new_path": "C:\\Users\\johann\\Documents\\b.docx", "size_bytes": 2048, "detected_at": "2026-08-24T08:30:00Z" }
+  ],
+
   "clipboard_events": [
     {
       "ts": "2026-08-24T08:05:12Z",
@@ -123,7 +131,7 @@ instance (`--mode client`); the first report goes out immediately at startup.
       "app": "chrome.exe",
       "size_bytes": 342,
       "sensitive": [ { "kind": "credit_card", "masked": "41**********11" } ],
-      "content": null
+      "large": false
     }
   ],
 
@@ -148,9 +156,15 @@ instance (`--mode client`); the first report goes out immediately at startup.
 - `clipboard_events[].kind` — `"copy"` or `"paste"`.
 - `clipboard_events[].app` — `null` when the source/destination program
   couldn't be determined.
-- `clipboard_events[].content` — present but `null` below
-  `clipboard_content_threshold_bytes` (default 50 KB); a string truncated to
-  `clipboard_content_max_bytes` (default 100 KB) at/above it.
+- `clipboard_events[].large` — `true` when the event's size is at/above
+  `clipboard_content_threshold_bytes` (default 50 KB). Clipboard text is
+  **never** sent; the former `content` field no longer exists.
+- `deleted_files` / `renamed_files` — diffed against the agent's previous
+  scan, capped at 500 each. Renames are paired by inode (macOS) or by a
+  unique size + mtime match (Windows); an unpaired disappearance is reported
+  as a delete. The first report after agent startup is a baseline, so both
+  lists are `[]`. Directories that could not be read are skipped rather than
+  reported as deleted.
 - `sensitive[].kind` — one of `credit_card`, `sa_id_number`, `ssn`, `jwt`,
   `api_key`, `private_key`, `password`. `masked` keeps only the first/last
   2 characters.

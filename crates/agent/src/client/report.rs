@@ -1,4 +1,5 @@
-use super::file_scan::{ChangedFile, FolderWrite};
+use super::file_scan::{ChangedFile, DeletedFile, FolderWrite, RenamedFile};
+use super::outbox::SendResult;
 use super::sensitive::SensitiveFinding;
 use crate::models::DiskEntry;
 use chrono::{DateTime, Utc};
@@ -17,6 +18,11 @@ pub struct ClientReport {
     /// Mounted disks with total/available space at report time.
     pub disks: Vec<DiskEntry>,
     pub changed_files: Vec<ChangedFile>,
+    /// Files that disappeared since the previous report (not paired to a
+    /// rename). Empty on the first report after startup.
+    pub deleted_files: Vec<DeletedFile>,
+    /// Files moved or renamed since the previous report.
+    pub renamed_files: Vec<RenamedFile>,
     pub clipboard_events: Vec<ClipboardEventReport>,
     /// Processes running at report time, busiest by CPU first (capped).
     pub running_processes: Vec<RunningProcessReport>,
@@ -40,8 +46,9 @@ pub struct RunningProcessReport {
     pub memory_bytes: Option<u64>,
 }
 
-/// One clipboard event in the wire format. `content` is `null` unless the
-/// event was at or above the configured size threshold.
+/// One clipboard event in the wire format. The clipboard text itself is never
+/// sent; `large` is true when the event was at or above the configured size
+/// threshold.
 #[derive(Debug, Serialize)]
 pub struct ClipboardEventReport {
     pub ts: DateTime<Utc>,
@@ -49,16 +56,18 @@ pub struct ClipboardEventReport {
     pub app: Option<String>,
     pub size_bytes: u64,
     pub sensitive: Vec<SensitiveFinding>,
-    pub content: Option<String>,
+    pub large: bool,
 }
 
-/// POST the report to `{scheme}://{domain}/audit_ready/client-report`.
+/// POST an already-serialized report to
+/// `{scheme}://{domain}/audit_ready/client-report`.
 ///
 /// If `token` is supplied, it is sent as `Authorization: Bearer <token>`.
-/// Any 2xx response counts as success; non-2xx is an error (the caller
-/// retries at the next interval, there is no local queue).
-pub fn post(endpoint: &str, token: Option<&str>, payload: &ClientReport) -> anyhow::Result<()> {
-    let body = serde_json::to_string(payload)?;
+/// 2xx is [`SendResult::Sent`]. 400/413/422 mean this exact payload can never
+/// be accepted ([`SendResult::Rejected`]); everything else (network errors,
+/// 401/403 while the token is being fixed, 404 before the server is deployed,
+/// 5xx) is [`SendResult::Retry`], so the on-disk outbox keeps the report.
+pub fn post_body(endpoint: &str, token: Option<&str>, body: &str) -> SendResult {
     let mut request = ureq::post(endpoint)
         .timeout(Duration::from_secs(60))
         .set("Content-Type", "application/json")
@@ -68,13 +77,16 @@ pub fn post(endpoint: &str, token: Option<&str>, payload: &ClientReport) -> anyh
         request = request.set("Authorization", &format!("Bearer {}", t));
     }
 
-    let response = request.send_string(&body)?;
-
-    let status = response.status();
-    if (200..300).contains(&status) {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("endpoint returned HTTP {}", status))
+    match request.send_string(body) {
+        Ok(response) if (200..300).contains(&response.status()) => SendResult::Sent,
+        Ok(response) => SendResult::Retry(format!("endpoint returned HTTP {}", response.status())),
+        Err(ureq::Error::Status(code, _)) if matches!(code, 400 | 413 | 422) => {
+            SendResult::Rejected(format!("endpoint returned HTTP {}", code))
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            SendResult::Retry(format!("endpoint returned HTTP {}", code))
+        }
+        Err(e) => SendResult::Retry(e.to_string()),
     }
 }
 
@@ -142,8 +154,20 @@ mod tests {
                 size_bytes: 48211,
                 modified_at: event_ts,
             }],
+            deleted_files: vec![DeletedFile {
+                path: "C:\\Users\\johann\\Documents\\old.docx".to_string(),
+                size_bytes: 1024,
+                last_modified_at: event_ts,
+                detected_at: period_end,
+            }],
+            renamed_files: vec![RenamedFile {
+                old_path: "C:\\Users\\johann\\Documents\\a.docx".to_string(),
+                new_path: "C:\\Users\\johann\\Documents\\b.docx".to_string(),
+                size_bytes: 2048,
+                detected_at: period_end,
+            }],
             clipboard_events: vec![
-                // Below the threshold: content is null.
+                // Below the threshold: not large.
                 ClipboardEventReport {
                     ts: event_ts,
                     kind: "copy".to_string(),
@@ -153,16 +177,16 @@ mod tests {
                         kind: "credit_card".to_string(),
                         masked: "41**********11".to_string(),
                     }],
-                    content: None,
+                    large: false,
                 },
-                // Above the threshold: content is present.
+                // Above the threshold: flagged large, still no content.
                 ClipboardEventReport {
                     ts: event_ts,
                     kind: "copy".to_string(),
                     app: Some("EXCEL.EXE".to_string()),
                     size_bytes: 61204,
                     sensitive: vec![],
-                    content: Some("big clipboard text".to_string()),
+                    large: true,
                 },
             ],
             total_copy_bytes: 61546,
@@ -195,17 +219,32 @@ mod tests {
             "2026-08-21T08:05:12Z"
         );
 
+        assert_eq!(json["deleted_files"][0]["size_bytes"], 1024);
+        assert_eq!(
+            json["deleted_files"][0]["path"],
+            "C:\\Users\\johann\\Documents\\old.docx"
+        );
+        assert_eq!(
+            json["renamed_files"][0]["old_path"],
+            "C:\\Users\\johann\\Documents\\a.docx"
+        );
+        assert_eq!(
+            json["renamed_files"][0]["new_path"],
+            "C:\\Users\\johann\\Documents\\b.docx"
+        );
+
         let small = &json["clipboard_events"][0];
         assert_eq!(small["kind"], "copy");
         assert_eq!(small["app"], "chrome.exe");
         assert_eq!(small["sensitive"][0]["kind"], "credit_card");
         assert_eq!(small["sensitive"][0]["masked"], "41**********11");
-        // Present in the JSON, explicitly null (content below threshold).
-        assert!(small.get("content").is_some());
-        assert!(small["content"].is_null());
+        assert_eq!(small["large"], false);
+        // Clipboard text is never part of the wire format.
+        assert!(small.get("content").is_none());
 
         let big = &json["clipboard_events"][1];
-        assert_eq!(big["content"], "big clipboard text");
+        assert_eq!(big["large"], true);
+        assert!(big.get("content").is_none());
 
         assert_eq!(json["total_copy_bytes"], 61546);
         assert_eq!(json["sensitive_hits"], 1);
@@ -214,10 +253,7 @@ mod tests {
         assert_eq!(json["running_processes"][0]["name"], "chrome.exe");
         assert_eq!(json["running_processes"][0]["pid"], 1234);
         assert_eq!(json["running_processes"][0]["cpu_percent"], 2.5);
-        assert_eq!(
-            json["running_processes"][0]["memory_bytes"],
-            524_288_000i64
-        );
+        assert_eq!(json["running_processes"][0]["memory_bytes"], 524_288_000i64);
         assert_eq!(
             json["folder_writes"][0]["folder"],
             "C:\\Users\\johann\\Documents"

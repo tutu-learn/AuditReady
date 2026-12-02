@@ -71,12 +71,10 @@ pub struct ClientSettings {
     /// contiguous for the User Audit away detection).
     #[serde(default = "default_client_report_interval")]
     pub report_interval_seconds: u64,
-    /// Clipboard events at or above this size include their text content.
+    /// Clipboard events at or above this size are flagged `large` in reports.
+    /// The clipboard text itself is never sent.
     #[serde(default = "default_clipboard_threshold")]
     pub clipboard_content_threshold_bytes: u64,
-    /// Clipboard text is truncated to this many bytes in reports.
-    #[serde(default = "default_clipboard_max")]
-    pub clipboard_content_max_bytes: u64,
     /// Root directory scanned for changed files. Defaults to the current
     /// user's home directory.
     #[serde(default)]
@@ -95,7 +93,6 @@ impl Default for ClientSettings {
         Self {
             report_interval_seconds: default_client_report_interval(),
             clipboard_content_threshold_bytes: default_clipboard_threshold(),
-            clipboard_content_max_bytes: default_clipboard_max(),
             scan_root: None,
             excluded_dirs: default_excluded_dirs(),
             action_poll_interval_seconds: default_action_poll_interval(),
@@ -113,10 +110,6 @@ fn default_action_poll_interval() -> u64 {
 
 fn default_clipboard_threshold() -> u64 {
     51200
-}
-
-fn default_clipboard_max() -> u64 {
-    102400
 }
 
 fn default_excluded_dirs() -> Vec<String> {
@@ -243,9 +236,7 @@ fn build_ws_url(domain: &str, path: &str) -> String {
     if domain.starts_with("ws://") || domain.starts_with("wss://") {
         return domain.trim_end_matches('/').to_string();
     }
-    let is_local = domain.starts_with("localhost")
-        || domain.starts_with("127.")
-        || domain == "::1";
+    let is_local = domain.starts_with("localhost") || domain.starts_with("127.") || domain == "::1";
     let scheme = if is_local { "ws" } else { "wss" };
     format!("{}://{}{}", scheme, domain, path)
 }
@@ -273,8 +264,10 @@ mod tests {
         let mut path = std::env::temp_dir();
         path.push(format!("auditready-bom-test-{}.json", std::process::id()));
         let mut file = std::fs::File::create(&path).unwrap();
-        file.write_all(b"\xef\xbb\xbf{\"server\":{\"domain\":\"api.example.com\",\"token\":\"t\"}}")
-            .unwrap();
+        file.write_all(
+            b"\xef\xbb\xbf{\"server\":{\"domain\":\"api.example.com\",\"token\":\"t\"}}",
+        )
+        .unwrap();
         drop(file);
 
         let settings = load(&path).unwrap();
@@ -293,7 +286,6 @@ mod tests {
                 "client": {
                     "report_interval_seconds": 900,
                     "clipboard_content_threshold_bytes": 1024,
-                    "clipboard_content_max_bytes": 4096,
                     "scan_root": "/tmp/scan",
                     "excluded_dirs": ["skipme"]
                 }
@@ -303,7 +295,6 @@ mod tests {
         assert_eq!(settings.mode.as_deref(), Some("client"));
         assert_eq!(settings.client.report_interval_seconds, 900);
         assert_eq!(settings.client.clipboard_content_threshold_bytes, 1024);
-        assert_eq!(settings.client.clipboard_content_max_bytes, 4096);
         assert_eq!(settings.client.scan_root.as_deref(), Some("/tmp/scan"));
         assert_eq!(settings.client.excluded_dirs, vec!["skipme".to_string()]);
 
@@ -312,7 +303,6 @@ mod tests {
         assert!(settings.mode.is_none());
         assert_eq!(settings.client.report_interval_seconds, 300);
         assert_eq!(settings.client.clipboard_content_threshold_bytes, 51200);
-        assert_eq!(settings.client.clipboard_content_max_bytes, 102400);
         assert!(settings.client.scan_root.is_none());
         assert!(settings
             .client
@@ -340,19 +330,17 @@ mod tests {
 
     #[test]
     fn deployments_url_derived_from_domain() {
-        let settings: AppSettings = serde_json::from_str(
-            r#"{"server": {"domain": "localhost:8000", "token": "t"}}"#,
-        )
-        .unwrap();
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"server": {"domain": "localhost:8000", "token": "t"}}"#)
+                .unwrap();
         assert_eq!(
             settings.deployments_url(),
             Some("ws://localhost:8000/audit_ready/deployments/ws".to_string())
         );
 
-        let settings: AppSettings = serde_json::from_str(
-            r#"{"server": {"domain": "api.example.com", "token": "t"}}"#,
-        )
-        .unwrap();
+        let settings: AppSettings =
+            serde_json::from_str(r#"{"server": {"domain": "api.example.com", "token": "t"}}"#)
+                .unwrap();
         assert_eq!(
             settings.deployments_url(),
             Some("wss://api.example.com/audit_ready/deployments/ws".to_string())

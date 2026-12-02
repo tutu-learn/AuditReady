@@ -3,6 +3,7 @@ mod cmd;
 mod collector;
 mod config;
 mod deployments;
+mod enrollment;
 mod iis;
 mod jobs;
 mod models;
@@ -11,7 +12,10 @@ mod pending_updates;
 mod process_monitor;
 mod publisher;
 mod script;
+mod service;
 mod tunnel;
+#[cfg(windows)]
+mod wua;
 
 use anyhow::Result;
 use std::sync::Arc;
@@ -24,11 +28,15 @@ fn main() -> Result<()> {
 
     // Parse a subset of CLI arguments manually to avoid adding a dependency.
     let mut config_path: Option<String> = None;
+    let mut enrollment_path: Option<String> = None;
     let mut mode_flag: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--config" && i + 1 < args.len() {
             config_path = Some(args[i + 1].clone());
+            i += 2;
+        } else if args[i] == "--enrollment" && i + 1 < args.len() {
+            enrollment_path = Some(args[i + 1].clone());
             i += 2;
         } else if args[i] == "--mode" && i + 1 < args.len() {
             mode_flag = Some(args[i + 1].clone());
@@ -36,6 +44,66 @@ fn main() -> Result<()> {
         } else {
             i += 1;
         }
+    }
+
+    // Subcommands used by Thruster's install flow:
+    //   auditready enroll --config ... --enrollment ...
+    //   auditready service install|uninstall|start|stop --config ...
+    let subcommand = args
+        .get(1)
+        .filter(|value| !value.starts_with("--"))
+        .cloned();
+    let effective_config = std::path::PathBuf::from(
+        config_path
+            .clone()
+            .unwrap_or_else(|| "appsettings.json".to_string()),
+    );
+    if let Some(command) = subcommand.as_deref() {
+        match command {
+            "enroll" => {
+                let enrollment = enrollment_path
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| enrollment::enrollment_path_for(&effective_config));
+                enrollment::enroll(&effective_config, &enrollment)?;
+                return Ok(());
+            }
+            "service" => {
+                let action = args.get(2).map(String::as_str).unwrap_or("");
+                match action {
+                    "install" => {
+                        if let Some(enrollment) = enrollment_path.as_deref() {
+                            enrollment::enroll(
+                                &effective_config,
+                                std::path::Path::new(enrollment),
+                            )?;
+                        }
+                        service::install(&effective_config)?;
+                    }
+                    "uninstall" => service::uninstall()?,
+                    "start" => service::start()?,
+                    "stop" => service::stop()?,
+                    other => anyhow::bail!(
+                        "unknown service action {:?}; expected install, uninstall, start or stop",
+                        other
+                    ),
+                }
+                return Ok(());
+            }
+            other => anyhow::bail!("unknown subcommand {:?}", other),
+        }
+    }
+
+    // --demo-dashboard: open the client dashboard with sample data (no config,
+    // no server connection) so the UI can be previewed.
+    if args.iter().any(|a| a == "--demo-dashboard") {
+        return demo_dashboard();
+    }
+
+    // A pending enrollment file is exchanged before loading settings, so the
+    // agent starts with a real token on the first run.
+    if enrollment::has_pending(&effective_config) {
+        enrollment::enroll_if_pending(&effective_config)?;
     }
 
     // Load appsettings.json if present; otherwise use defaults.
@@ -87,7 +155,10 @@ fn main() -> Result<()> {
         println!("AuditReady — Installed Software");
         println!("Host    : {}", report.hostname);
         println!("OS      : {} {}", report.os, report.os_version);
-        println!("Scanned : {}", report.scanned_at.format("%Y-%m-%d %H:%M:%S UTC"));
+        println!(
+            "Scanned : {}",
+            report.scanned_at.format("%Y-%m-%d %H:%M:%S UTC")
+        );
         println!("Total   : {} packages", report.software_count);
         println!("{}", "─".repeat(72));
         println!("Disks");
@@ -219,26 +290,45 @@ async fn async_setup(
     let push_iis = iis_cache.clone();
     let push_stats = client_bundle.as_ref().map(|(s, _)| s.clone());
     tokio::task::spawn_blocking(move || {
-        if let Err(e) = publisher::run(&push_domain, push_interval, Some(&push_token), push_cache, push_iis, push_stats) {
+        if let Err(e) = publisher::run(
+            &push_domain,
+            push_interval,
+            Some(&push_token),
+            push_cache,
+            push_iis,
+            push_stats,
+        ) {
             tracing::error!("telemetry publisher failed: {}", e);
         }
     });
 
     // Poll for and execute patch jobs (package/OS updates queued by the
     // server). Synchronous loop on its own blocking task.
-    let job_domain = domain.clone();
-    let job_token = token.clone();
-    tokio::task::spawn_blocking(move || {
-        if let Err(e) = jobs::run(&job_domain, &job_token) {
-            tracing::error!("patch job poller failed: {}", e);
-        }
-    });
+    //
+    // Client mode runs as a limited per-user instance next to the privileged
+    // agent instance, with the same token. Installing OS updates needs
+    // elevation, so an unprivileged client must not poll: it would win the
+    // race for a job it cannot perform and fail it (Windows Update returns
+    // access denied). The privileged instance owns the job queue.
+    if mode == "client" && !is_privileged() {
+        tracing::info!(
+            "client mode without elevation: patch jobs are left to the privileged agent"
+        );
+    } else {
+        let job_domain = domain.clone();
+        let job_token = token.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = jobs::run(&job_domain, &job_token) {
+                tracing::error!("patch job poller failed: {}", e);
+            }
+        });
+    }
 
     // Remote shell tunnel if enabled. Dials out to the broker and serves channels.
     if settings.server.tunnel_enabled {
-        let broker_url = settings
-            .broker_url()
-            .ok_or_else(|| anyhow::anyhow!("tunnel is enabled but server.domain is not configured"))?;
+        let broker_url = settings.broker_url().ok_or_else(|| {
+            anyhow::anyhow!("tunnel is enabled but server.domain is not configured")
+        })?;
         let tunnel_shell = settings.server.tunnel_shell.clone();
         let tunnel_cwd = settings.server.tunnel_cwd.clone();
         tokio::spawn(tunnel::run(
@@ -253,9 +343,9 @@ async fn async_setup(
     // deployments pushed by the server instead of waiting for the 15s patch-job
     // poll. Patch jobs stay on their own poller.
     if settings.server.deployments_enabled {
-        let deployments_url = settings
-            .deployments_url()
-            .ok_or_else(|| anyhow::anyhow!("deployments is enabled but server.domain is not configured"))?;
+        let deployments_url = settings.deployments_url().ok_or_else(|| {
+            anyhow::anyhow!("deployments is enabled but server.domain is not configured")
+        })?;
         tokio::spawn(deployments::run(deployments_url, token.clone()));
     }
 
@@ -271,7 +361,12 @@ async fn async_setup(
             .map(|(s, _)| s.clone())
             .expect("client_stats set for client mode");
         tokio::task::spawn_blocking(move || {
-            if let Err(e) = client::run(&client_settings, &client_domain, &client_token, client_stats) {
+            if let Err(e) = client::run(
+                &client_settings,
+                &client_domain,
+                &client_token,
+                client_stats,
+            ) {
                 tracing::error!("client mode failed: {}", e);
             }
         });
@@ -340,6 +435,23 @@ async fn async_setup(
     }
 }
 
+/// Is this process privileged enough to run patch jobs (root on unix, an
+/// elevated token on Windows)?
+fn is_privileged() -> bool {
+    #[cfg(windows)]
+    {
+        wua::is_elevated()
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
 /// Detach from the console only when this process is the sole process
 /// attached to it — i.e. the console was created for us (Task Scheduler
 /// launch) and its window would otherwise sit on the user's desktop.
@@ -361,4 +473,105 @@ fn truncate(s: &str, max: usize) -> &str {
     } else {
         &s[..max]
     }
+}
+
+/// Populates fake stats/actions and runs the real dashboard UI on them.
+fn demo_dashboard() -> Result<()> {
+    use chrono::{Duration as D, Utc};
+    use client::actions::{ActionItem, HistoryAction, PendingAction};
+    use serde_json::json;
+
+    std::env::set_var("AUDITREADY_DEMO", "1");
+    let stats = client::stats::new_shared();
+    {
+        let mut s = stats.lock().unwrap();
+        s.last_report_at = Some(Utc::now() - D::minutes(3));
+        s.next_report_at = Some(Utc::now() + D::minutes(2));
+        s.clipboard_events = 128;
+        s.mouse_events = 5421;
+        s.files_scanned = 9312;
+        s.sensitive_hits = 4;
+        s.total_processes = 214;
+        s.flagged_processes = 0;
+        s.network_connections = 57;
+    }
+    let item = |name: &str, title: &str, due: String| ActionItem {
+        name: name.into(),
+        title: title.into(),
+        action_type: "notice".into(),
+        status: "Pending".into(),
+        payload: json!({}),
+        action_plan: json!([
+            {"label": "Acknowledge", "command": "ack", "style": "primary"},
+            {"label": "Remind me later", "command": "snooze", "style": "secondary"}
+        ]),
+        assigned_user: "demo.user".into(),
+        due_at: due,
+    };
+    let actions = client::actions::new_shared();
+    // Pending actions replace the dashboard with a full-screen popup, so only
+    // add one when asked (`--demo-dashboard --popup`).
+    if std::env::args().any(|a| a == "--popup") {
+        client::actions::push_action(
+            &actions,
+            PendingAction::from_item(item(
+                "A-1",
+                "Review updated acceptable use policy",
+                String::new(),
+            )),
+        );
+    }
+    client::actions::push_action(
+        &actions,
+        PendingAction::from_item(item(
+            "A-2",
+            "Quarterly security awareness check",
+            (Utc::now() + D::days(2)).to_rfc3339(),
+        )),
+    );
+    client::actions::push_action(
+        &actions,
+        PendingAction::from_item(item(
+            "A-3",
+            "Confirm USB storage policy",
+            (Utc::now() + D::days(5)).to_rfc3339(),
+        )),
+    );
+    // `--policy md|pdf`: a policy-acceptance action whose document is served by
+    // `python3 -m http.server 8765` from the demo folder.
+    let argv: Vec<String> = std::env::args().collect();
+    if let Some(i) = argv.iter().position(|a| a == "--policy") {
+        let file = if argv.get(i + 1).map(String::as_str) == Some("pdf") {
+            "policy.pdf"
+        } else {
+            "policy.md"
+        };
+        let mut policy = item("P-1", "Acceptable Use Policy v3.2", String::new());
+        policy.action_type = "policy".into();
+        policy.payload = json!({ "document_url": format!("http://localhost:8765/{file}") });
+        policy.action_plan = json!([
+            {"label": "Accept", "command": "accept", "style": "primary"},
+            {"label": "Remind me later", "command": "snooze", "style": "secondary"}
+        ]);
+        client::actions::push_action(&actions, PendingAction::from_item(policy));
+    }
+    {
+        let mut st = actions.lock().unwrap();
+        st.history.push(HistoryAction {
+            item: item("A-0", "Install pending OS updates", String::new()),
+            status: "Completed".into(),
+            result: json!({}),
+            error_message: String::new(),
+            completed_at: Utc::now() - D::hours(5),
+        });
+        st.history.push(HistoryAction {
+            item: item("A--1", "Run endpoint scan", String::new()),
+            status: "Failed".into(),
+            result: json!({}),
+            error_message: "Scanner service unavailable".into(),
+            completed_at: Utc::now() - D::days(1),
+        });
+    }
+    client::frontend::run(stats, actions, String::new(), String::new())
+        .map_err(|e| anyhow::anyhow!("dashboard failed: {e}"))
 }

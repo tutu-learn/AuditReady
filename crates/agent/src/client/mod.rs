@@ -5,11 +5,12 @@ pub(crate) mod actions;
 pub(crate) mod alerts;
 mod clipboard;
 mod file_scan;
+pub mod frontend;
 mod mouse;
+mod outbox;
 pub(crate) mod report;
 mod runner;
 mod sensitive;
-pub mod frontend;
 pub mod stats;
 
 pub use runner::run;

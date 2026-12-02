@@ -17,8 +17,21 @@
     </cargoProject>
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="d602f251-8b3a-4e38-81e3-dbc9f37ff262" name="Changes" comment="feat(client): add full-screen action popup for pending actions and simplify pending tab UI&#10;&#10;- Introduce a full-screen popup to display pending actions, ensuring users address them before accessing the dashboard.&#10;- Simplify the pending tab by removing redundant action card rendering logic.">
+    <list default="true" id="d602f251-8b3a-4e38-81e3-dbc9f37ff262" name="Changes" comment="feat(client): enhance dashboard visibility and native modal alerts for new actions&#10;&#10;- Open or focus the dashboard window alongside showing a native modal alert for new pending actions, ensuring visibility even when minimized.&#10;- Introduce `Message::NoOp` for improved task handling.&#10;- Add macOS-specific logic to ensure modals appear above other windows.">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/README.md" beforeDir="false" afterPath="$PROJECT_DIR$/README.md" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/Cargo.toml" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/Cargo.toml" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/client/file_scan.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/client/file_scan.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/client/frontend/dashboard.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/client/frontend/dashboard.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/client/frontend/mod.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/client/frontend/mod.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/client/frontend/theme.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/client/frontend/theme.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/client/mod.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/client/mod.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/client/report.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/client/report.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/client/runner.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/client/runner.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/config.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/config.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/jobs.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/jobs.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/crates/agent/src/main.rs" beforeDir="false" afterPath="$PROJECT_DIR$/crates/agent/src/main.rs" afterDir="false" />
+      <change beforePath="$PROJECT_DIR$/docs/server-payloads.md" beforeDir="false" afterPath="$PROJECT_DIR$/docs/server-payloads.md" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -26,7 +39,7 @@
     <option name="LAST_RESOLUTION" value="IGNORE" />
   </component>
   <component name="EmbeddingIndexingInfo">
-    <option name="cachedIndexableFilesCount" value="80" />
+    <option name="cachedIndexableFilesCount" value="83" />
     <option name="fileBasedEmbeddingIndicesEnabled" value="true" />
   </component>
   <component name="ExecutionTargetManager" SELECTED_TARGET="RsBuildProfile:test" />
@@ -54,23 +67,23 @@
   </component>
   <component name="NextEditCompletionFeaturesState">
     <decayedCancelled>
-      <entry key="MS100" value="1.403283009963874" />
-      <entry key="MS500" value="4.150467737922572" />
-      <entry key="S2" value="6.6448525661968425" />
-      <entry key="S5" value="7.414298051164168" />
-      <entry key="S10" value="7.699278925141266" />
-      <entry key="S30" value="7.963538465034627" />
-      <entry key="S60" value="8.767657771230706" />
-      <entry key="M2" value="10.954286322261392" />
-      <entry key="M5" value="14.50412662899954" />
-      <entry key="M10" value="16.458045739879537" />
-      <entry key="M15" value="17.232174285874144" />
-      <entry key="M30" value="18.077304933948078" />
-      <entry key="H1" value="18.528523619187883" />
-      <entry key="H2" value="18.761673309302573" />
-      <entry key="H4" value="18.88018235615789" />
-      <entry key="D1" value="18.97993890254988" />
-      <entry key="W1" value="18.9971318802925" />
+      <entry key="MS100" value="1.4632682860236494" />
+      <entry key="MS500" value="2.932421529058653" />
+      <entry key="S2" value="3.6784997001343718" />
+      <entry key="S5" value="3.8662337490308847" />
+      <entry key="S10" value="3.932265038798725" />
+      <entry key="S30" value="4.200877746141403" />
+      <entry key="S60" value="5.973059464700879" />
+      <entry key="M2" value="10.513885783181259" />
+      <entry key="M5" value="18.681301163548188" />
+      <entry key="M10" value="23.754866066162702" />
+      <entry key="M15" value="25.883800907725576" />
+      <entry key="M30" value="28.285473997197332" />
+      <entry key="H1" value="29.600884184155387" />
+      <entry key="H2" value="30.289612874912535" />
+      <entry key="H4" value="30.642051876634245" />
+      <entry key="D1" value="30.93995531849315" />
+      <entry key="W1" value="30.991412665373346" />
     </decayedCancelled>
     <decayedSelected>
       <entry key="MS100" value="0.0" />
@@ -92,23 +105,23 @@
       <entry key="W1" value="0.0" />
     </decayedSelected>
     <decayedShown>
-      <entry key="MS100" value="1.3564148244997187" />
-      <entry key="MS500" value="4.104457841756765" />
-      <entry key="S2" value="6.625234818695861" />
-      <entry key="S5" value="7.405472027510832" />
-      <entry key="S10" value="7.694685736991454" />
-      <entry key="S30" value="7.961953793674258" />
-      <entry key="S60" value="8.766787391753224" />
-      <entry key="M2" value="10.953742288657857" />
-      <entry key="M5" value="14.50383721808921" />
-      <entry key="M10" value="16.457881126608438" />
-      <entry key="M15" value="17.232059271876974" />
-      <entry key="M30" value="18.077244545488856" />
-      <entry key="H1" value="18.528492654996395" />
-      <entry key="H2" value="18.761657628185954" />
-      <entry key="H4" value="18.8801744650065" />
-      <entry key="D1" value="18.97993758025903" />
-      <entry key="W1" value="18.997131691219003" />
+      <entry key="MS100" value="1.4225784263888954" />
+      <entry key="MS500" value="2.912899772651495" />
+      <entry key="S2" value="3.6719620111974884" />
+      <entry key="S5" value="3.863446411555214" />
+      <entry key="S10" value="3.9308408512022" />
+      <entry key="S30" value="4.200360671904631" />
+      <entry key="S60" value="5.9726588453525284" />
+      <entry key="M2" value="10.513496245979663" />
+      <entry key="M5" value="18.681002075894245" />
+      <entry key="M10" value="23.754670603057903" />
+      <entry key="M15" value="25.883657602768906" />
+      <entry key="M30" value="28.285394969648397" />
+      <entry key="H1" value="29.60084264165739" />
+      <entry key="H2" value="30.289591571372032" />
+      <entry key="H4" value="30.642041088518763" />
+      <entry key="D1" value="30.939953501252877" />
+      <entry key="W1" value="30.99141240529313" />
     </decayedShown>
   </component>
   <component name="ProjectColorInfo">{
@@ -120,28 +133,28 @@
     <option name="hideEmptyMiddlePackages" value="true" />
     <option name="showLibraryContents" value="true" />
   </component>
-  <component name="PropertiesComponent"><![CDATA[{
-  "keyToString": {
-    "CidrDebugProfileConversion": "true",
-    "ModuleVcsDetector.initialDetectionPerformed": "true",
-    "RunOnceActivity.MCP Project settings loaded": "true",
-    "RunOnceActivity.ShowReadmeOnStart": "true",
-    "RunOnceActivity.git.unshallow": "true",
-    "RunOnceActivity.rust.reset.selective.auto.import": "true",
-    "RunOnceActivity.typescript.service.memoryLimit.init": "true",
-    "codeWithMe.voiceChat.enabledByDefault": "false",
-    "git-widget-placeholder": "main",
-    "last_opened_file_path": "/Users/johannnefdt/RustroverProjects/AuditReady",
-    "node.js.detected.package.eslint": "true",
-    "node.js.detected.package.tslint": "true",
-    "node.js.selected.package.eslint": "(autodetect)",
-    "node.js.selected.package.tslint": "(autodetect)",
-    "nodejs_package_manager_path": "npm",
-    "org.rust.cargo.project.model.PROJECT_DISCOVERY": "true",
-    "org.rust.cargo.project.model.impl.CargoExternalSystemProjectAware.subscribe.first.balloon": "",
-    "org.rust.first.attach.projects": "true"
+  <component name="PropertiesComponent">{
+  &quot;keyToString&quot;: {
+    &quot;CidrDebugProfileConversion&quot;: &quot;true&quot;,
+    &quot;ModuleVcsDetector.initialDetectionPerformed&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.MCP Project settings loaded&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.ShowReadmeOnStart&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.git.unshallow&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.rust.reset.selective.auto.import&quot;: &quot;true&quot;,
+    &quot;RunOnceActivity.typescript.service.memoryLimit.init&quot;: &quot;true&quot;,
+    &quot;codeWithMe.voiceChat.enabledByDefault&quot;: &quot;false&quot;,
+    &quot;git-widget-placeholder&quot;: &quot;main&quot;,
+    &quot;last_opened_file_path&quot;: &quot;/Users/johannnefdt/RustroverProjects/AuditReady&quot;,
+    &quot;node.js.detected.package.eslint&quot;: &quot;true&quot;,
+    &quot;node.js.detected.package.tslint&quot;: &quot;true&quot;,
+    &quot;node.js.selected.package.eslint&quot;: &quot;(autodetect)&quot;,
+    &quot;node.js.selected.package.tslint&quot;: &quot;(autodetect)&quot;,
+    &quot;nodejs_package_manager_path&quot;: &quot;npm&quot;,
+    &quot;org.rust.cargo.project.model.PROJECT_DISCOVERY&quot;: &quot;true&quot;,
+    &quot;org.rust.cargo.project.model.impl.CargoExternalSystemProjectAware.subscribe.first.balloon&quot;: &quot;&quot;,
+    &quot;org.rust.first.attach.projects&quot;: &quot;true&quot;
   }
-}]]></component>
+}</component>
   <component name="RunManager" selected="Cargo.Test AuditReady">
     <configuration name="Run auditready" type="CargoCommandRunConfiguration" factoryName="Cargo Command">
       <option name="command" value="run --package auditready --bin auditready" />
@@ -210,6 +223,7 @@
     <MESSAGE value="feat(scripts): add macOS client update script and README instructions&#10;&#10;Introduce `update-client-macos.sh` to update the AuditReady client-mode LaunchAgent on macOS, replacing the binary and restarting the agent. Update the README with detailed usage instructions." />
     <MESSAGE value="feat(client+scripts): migrate to WebSocket actions and improve macOS client handling&#10;&#10;- Replace legacy action polling with WebSocket-based action push channel and add fallback HTTP polling for reliability.  &#10;- Update macOS scripts to handle client-specific updates (`auditready-update-client`) and support new functionality.  &#10;- Enhance README with client mode installation, WebSocket actions, and complete uninstall instructions.  &#10;- Introduce `Tab` UI for distinguishing pending and history actions in the dashboard." />
     <MESSAGE value="feat(client): add full-screen action popup for pending actions and simplify pending tab UI&#10;&#10;- Introduce a full-screen popup to display pending actions, ensuring users address them before accessing the dashboard.&#10;- Simplify the pending tab by removing redundant action card rendering logic." />
-    <option name="LAST_COMMIT_MESSAGE" value="feat(client): add full-screen action popup for pending actions and simplify pending tab UI&#10;&#10;- Introduce a full-screen popup to display pending actions, ensuring users address them before accessing the dashboard.&#10;- Simplify the pending tab by removing redundant action card rendering logic." />
+    <MESSAGE value="feat(client): enhance dashboard visibility and native modal alerts for new actions&#10;&#10;- Open or focus the dashboard window alongside showing a native modal alert for new pending actions, ensuring visibility even when minimized.&#10;- Introduce `Message::NoOp` for improved task handling.&#10;- Add macOS-specific logic to ensure modals appear above other windows." />
+    <option name="LAST_COMMIT_MESSAGE" value="feat(client): enhance dashboard visibility and native modal alerts for new actions&#10;&#10;- Open or focus the dashboard window alongside showing a native modal alert for new pending actions, ensuring visibility even when minimized.&#10;- Introduce `Message::NoOp` for improved task handling.&#10;- Add macOS-specific logic to ensure modals appear above other windows." />
   </component>
 </project>
