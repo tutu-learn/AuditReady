@@ -117,6 +117,11 @@ fn main() -> Result<()> {
         }
         None => config::AppSettings::default(),
     };
+    // Per-user variables from the Sebrus Apps assignment. Apply them before
+    // the AUDITREADY_* overrides so those still behave as the final word.
+    for (key, value) in &settings.env {
+        std::env::set_var(key, value);
+    }
     settings.apply_env_overrides();
     // Mode precedence: --mode flag beats AUDITREADY_MODE beats the config file.
     let mode = mode_flag

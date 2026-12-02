@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Top-level application settings loaded from `appsettings.json`.
@@ -12,6 +13,10 @@ pub struct AppSettings {
     pub mode: Option<String>,
     #[serde(default)]
     pub client: ClientSettings,
+    /// Per-user environment variables delivered by Sebrus Apps on assignment.
+    /// Applied to the process (and inherited by children) at startup.
+    #[serde(default)]
+    pub env: HashMap<String, String>,
 }
 
 /// Settings for the single backend server.

@@ -197,6 +197,9 @@ fn write_settings(config_path: &Path, response: &Value) -> Result<()> {
         settings["server"]["deployments_enabled"] = json!(true);
     }
     settings["mode"] = json!("client");
+    if let Some(env_vars) = response.get("env_vars").and_then(|value| value.as_object()) {
+        settings["env"] = Value::Object(env_vars.clone());
+    }
 
     let text = serde_json::to_vec_pretty(&settings)?;
     write_private(config_path, &text)
