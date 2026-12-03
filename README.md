@@ -315,6 +315,13 @@ the agent shows them in the dashboard's **Pending** tab. Results are sent back
 over the same WebSocket, with the older HTTP poll/result endpoints kept as a
 fallback.
 
+When the pushed action is an **Accept Policy Update** for a policy or SOP, the
+server includes a `payload.document_url`. The client opens the action window
+and renders that PDF in-app (downloaded with the agent's bearer token), and
+keeps the Accept button disabled until the document has been scrolled to the
+end. A newly pushed policy jumps to the front of the pending queue so its PDF
+opens immediately.
+
 The `restart-windows.ps1` and `restart-macos.sh` helpers also restart the
 client task/agent when it is installed.
 

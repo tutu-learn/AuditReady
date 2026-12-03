@@ -99,7 +99,21 @@ fn is_scheduled(due_at: &str) -> bool {
     }
 }
 
+/// True when the action carries a policy/SOP PDF to show in the popup.
+fn has_document(action: &PendingAction) -> bool {
+    action
+        .item
+        .payload
+        .get("document_url")
+        .and_then(|v| v.as_str())
+        .is_some_and(|url| !url.is_empty())
+}
+
 /// Add an action to either pending or scheduled based on its due date.
+///
+/// A newly pushed policy document goes to the front of the pending queue so
+/// the dashboard opens that PDF immediately, even if other (older) actions are
+/// still waiting. Other actions keep their insertion order.
 pub fn push_action(actions: &SharedActions, pending: PendingAction) {
     let mut state = actions.lock().unwrap();
     let target = if is_scheduled(&pending.item.due_at) {
@@ -108,7 +122,11 @@ pub fn push_action(actions: &SharedActions, pending: PendingAction) {
         &mut state.pending
     };
     if !target.iter().any(|a| a.item.name == pending.item.name) {
-        target.push(pending);
+        if has_document(&pending) && !is_scheduled(&pending.item.due_at) {
+            target.insert(0, pending);
+        } else {
+            target.push(pending);
+        }
     }
 }
 
@@ -425,4 +443,50 @@ fn report_result(
         anyhow::bail!("{}", message);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(name: &str, payload: Value) -> PendingAction {
+        PendingAction::from_item(ActionItem {
+            name: name.into(),
+            title: name.into(),
+            action_type: "Accept Policy Update".into(),
+            status: "Pending".into(),
+            payload,
+            action_plan: json!([]),
+            assigned_user: String::new(),
+            due_at: String::new(),
+        })
+    }
+
+    #[test]
+    fn newly_pushed_policy_document_goes_to_front() {
+        let actions = new_shared();
+        push_action(&actions, pending("old-action", json!({})));
+        push_action(
+            &actions,
+            pending(
+                "policy-action",
+                json!({ "document_url": "/audit_ready/actions/document?type=Policy%20Document" }),
+            ),
+        );
+
+        let state = actions.lock().unwrap();
+        let names: Vec<&str> = state.pending.iter().map(|a| a.item.name.as_str()).collect();
+        assert_eq!(names, vec!["policy-action", "old-action"]);
+    }
+
+    #[test]
+    fn plain_actions_keep_insertion_order() {
+        let actions = new_shared();
+        push_action(&actions, pending("first", json!({})));
+        push_action(&actions, pending("second", json!({})));
+
+        let state = actions.lock().unwrap();
+        let names: Vec<&str> = state.pending.iter().map(|a| a.item.name.as_str()).collect();
+        assert_eq!(names, vec!["first", "second"]);
+    }
 }
