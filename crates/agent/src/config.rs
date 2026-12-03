@@ -159,10 +159,8 @@ impl AppSettings {
     /// Override settings from environment variables.
     ///
     /// Supported variables (all optional):
-    /// - `AUDIT_READY_URL` (preferred; a full URL or bare host)
+    /// - `AUDIT_READY_URL` (a full URL or bare host)
     /// - `AUDIT_READY_TOKEN`
-    /// - `AUDITREADY_DOMAIN` (legacy alias)
-    /// - `AUDITREADY_TOKEN` (legacy alias)
     /// - `AUDITREADY_INTERVAL_SECONDS`
     /// - `AUDITREADY_TUNNEL_ENABLED`
     /// - `AUDITREADY_TUNNEL_SHELL`
@@ -176,16 +174,8 @@ impl AppSettings {
             if !v.trim().is_empty() {
                 self.server.domain = Some(normalize_domain(&v));
             }
-        } else if let Ok(v) = std::env::var("AUDITREADY_DOMAIN") {
-            if !v.trim().is_empty() {
-                self.server.domain = Some(normalize_domain(&v));
-            }
         }
         if let Ok(v) = std::env::var("AUDIT_READY_TOKEN") {
-            if !v.is_empty() {
-                self.server.token = Some(v);
-            }
-        } else if let Ok(v) = std::env::var("AUDITREADY_TOKEN") {
             if !v.is_empty() {
                 self.server.token = Some(v);
             }
