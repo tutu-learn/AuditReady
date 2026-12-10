@@ -67,9 +67,31 @@ pub struct HistoryAction {
     pub completed_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// A policy or SOP waiting for this user's approval (the "Waiting Approval"
+/// tab). Comes from `POST /audit_ready/actions/approvals`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct ApprovalItem {
+    pub id: i64,
+    pub title: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub document_type: String,
+    #[serde(default)]
+    pub requested_by: String,
+    #[serde(default)]
+    pub requested_at: String,
+    #[serde(default)]
+    pub reminder_times: String,
+    #[serde(default)]
+    pub document_url: String,
+}
+
 /// Shared action state used by the poller, WebSocket client, and UI.
 #[derive(Clone)]
 pub struct ActionState {
+    /// Documents waiting for this user's approval, newest first.
+    pub approvals: Vec<ApprovalItem>,
     pub pending: Vec<PendingAction>,
     pub scheduled: Vec<PendingAction>,
     pub history: Vec<HistoryAction>,
@@ -81,6 +103,7 @@ pub type SharedActions = Arc<Mutex<ActionState>>;
 
 pub fn new_shared() -> SharedActions {
     Arc::new(Mutex::new(ActionState {
+        approvals: vec![],
         pending: vec![],
         scheduled: vec![],
         history: vec![],
@@ -241,6 +264,12 @@ pub fn run(
                     push_action(&shared, action);
                 }
 
+                // Refresh the "Waiting Approval" tab alongside the action poll.
+                match fetch_approvals(domain, token) {
+                    Ok(list) => shared.lock().unwrap().approvals = list,
+                    Err(e) => tracing::warn!("approvals refresh failed: {}", e),
+                }
+
                 // Mark connection healthy through the stats handle.
                 let _ = super::stats::record_client_report(&stats, Utc::now(), 0, 0, 0, 0);
             }
@@ -252,6 +281,92 @@ pub fn run(
 
         std::thread::sleep(Duration::from_secs(poll_interval_seconds));
     }
+}
+
+/// Fetch the documents waiting for this user's approval.
+pub fn fetch_approvals(domain: &str, token: &str) -> anyhow::Result<Vec<ApprovalItem>> {
+    let url = build_http_url(domain, "/audit_ready/actions/approvals");
+    let resp = ureq::post(&url)
+        .set("Authorization", &format!("Bearer {}", token))
+        .set("Content-Type", "application/json")
+        .send_string("{}")?;
+    let body: Value = serde_json::from_str(&resp.into_string()?)?;
+    if !body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        anyhow::bail!("approvals request refused");
+    }
+    Ok(body
+        .get("approvals")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Send the approver's decision (`approve` or `reject`) with their notes.
+/// On success the server closes the approval's actions; the local copies are
+/// moved to history here.
+pub fn send_decision(
+    domain: &str,
+    token: &str,
+    actions: &SharedActions,
+    approval_id: i64,
+    approve: bool,
+    notes: &str,
+) -> anyhow::Result<()> {
+    let url = build_http_url(domain, "/audit_ready/actions/approval-decision");
+    let body = serde_json::to_string(&json!({
+        "approval_id": approval_id,
+        "decision": if approve { "approve" } else { "reject" },
+        "notes": notes,
+    }))?;
+    let resp = ureq::post(&url)
+        .set("Authorization", &format!("Bearer {}", token))
+        .set("Content-Type", "application/json")
+        .send_string(&body)?;
+    let body: Value = serde_json::from_str(&resp.into_string()?)?;
+    if !body.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        let message = body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("decision refused");
+        anyhow::bail!("{}", message);
+    }
+
+    // Move this approval's local actions to history and drop it from the tab.
+    let outcome = if approve { "Approved" } else { "Rejected" };
+    let matching: Vec<ActionItem> = {
+        let state = actions.lock().unwrap();
+        state
+            .pending
+            .iter()
+            .chain(state.scheduled.iter())
+            .filter(|a| approval_id_of(&a.item) == Some(approval_id))
+            .map(|a| a.item.clone())
+            .collect()
+    };
+    for item in matching {
+        record_history(
+            actions,
+            item,
+            "Completed".into(),
+            json!({ "decision": outcome, "notes": notes, "decided_at": Utc::now().to_rfc3339() }),
+            String::new(),
+        );
+    }
+    actions
+        .lock()
+        .unwrap()
+        .approvals
+        .retain(|a| a.id != approval_id);
+    Ok(())
+}
+
+/// `payload.approval_id` of an `Approve Document` action.
+pub fn approval_id_of(item: &ActionItem) -> Option<i64> {
+    item.payload.get("approval_id").and_then(|v| v.as_i64())
 }
 
 /// Low-level HTTP poll used by both the blocking poller and the websocket

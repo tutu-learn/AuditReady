@@ -1,11 +1,13 @@
 //! iced-based stats dashboard window.
 
-use iced::widget::{button, column, container, row, scrollable, text};
+use iced::widget::{button, column, container, row, scrollable, text, text_editor};
 use iced::window;
 use iced::{Element, Length, Subscription, Task};
 use std::time::Duration;
 
-use crate::client::actions::{HistoryAction, PendingAction, SharedActions};
+use crate::client::actions::{
+    approval_id_of, ApprovalItem, HistoryAction, PendingAction, SharedActions,
+};
 use crate::client::frontend::document::{self, Document, Loaded};
 use crate::client::frontend::{theme, tray};
 use crate::client::stats::{self, ClientStats, SharedStats};
@@ -13,6 +15,7 @@ use crate::client::stats::{self, ClientStats, SharedStats};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Tab {
     Pending,
+    Waiting,
     Scheduled,
     History,
 }
@@ -33,6 +36,14 @@ pub enum Message {
     /// Vertical scroll position of the document viewer (0.0..=1.0).
     DocScrolled(f32),
     RetryDoc,
+    /// The reviewer typed in the notes box.
+    NotesEdited(text_editor::Action),
+    /// Open a document from the "Waiting Approval" tab.
+    OpenApproval(i64),
+    CloseApproval,
+    /// Approve (`true`) or reject (`false`) the approval with the current notes.
+    Decide(i64, bool),
+    Decided(Result<(), String>),
 }
 
 /// State of the policy document attached to the front pending action.
@@ -71,6 +82,11 @@ pub struct State {
     doc_name: Option<String>,
     doc: DocState,
     doc_read: bool,
+    approvals: Vec<ApprovalItem>,
+    open_approval: Option<ApprovalItem>,
+    notes: text_editor::Content,
+    deciding: bool,
+    decision_error: Option<String>,
 }
 
 /// Blocks the calling thread until the user quits from the tray menu.
@@ -124,6 +140,11 @@ fn boot(
         doc_name: None,
         doc: DocState::None,
         doc_read: false,
+        approvals: Vec::new(),
+        open_approval: None,
+        notes: text_editor::Content::new(),
+        deciding: false,
+        decision_error: None,
     };
     // Demo mode (`--demo-dashboard`): show the window immediately.
     let startup = if std::env::var_os("AUDITREADY_DEMO").is_some() {
@@ -162,19 +183,36 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.pending_actions = action_state.pending;
             state.scheduled_actions = action_state.scheduled;
             state.history_actions = action_state.history;
+            state.approvals = action_state.approvals;
+            // A request that was decided elsewhere (or superseded) disappears.
+            if let Some(open) = &state.open_approval {
+                if !state.approvals.iter().any(|a| a.id == open.id) && !state.deciding {
+                    state.open_approval = None;
+                }
+            }
 
             // Start downloading the policy document of the front action (once
             // per action); drop any stale document when it's gone.
             let mut doc_task = Task::none();
-            match state
+            let front = state
                 .pending_actions
                 .first()
                 .map(|a| (a.item.name.clone(), document_url(a)))
-            {
+                .or_else(|| {
+                    state.open_approval.as_ref().map(|ap| {
+                        (
+                            format!("approval:{}", ap.id),
+                            Some(ap.document_url.clone()).filter(|u| !u.is_empty()),
+                        )
+                    })
+                });
+            match front {
                 Some((name, Some(url))) if state.doc_name.as_deref() != Some(name.as_str()) => {
                     state.doc_name = Some(name.clone());
                     state.doc = DocState::Loading;
                     state.doc_read = false;
+                    state.notes = text_editor::Content::new();
+                    state.decision_error = None;
                     let (domain, token) = (state.domain.clone(), state.token.clone());
                     doc_task = Task::perform(
                         async move {
@@ -222,6 +260,63 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             doc_task
         }
         Message::NoOp => Task::none(),
+        Message::NotesEdited(action) => {
+            state.notes.perform(action);
+            Task::none()
+        }
+        Message::OpenApproval(id) => {
+            state.open_approval = state.approvals.iter().find(|a| a.id == id).cloned();
+            state.notes = text_editor::Content::new();
+            state.decision_error = None;
+            // Force a (re)download of the document for this approval.
+            state.doc_name = None;
+            state.doc = DocState::None;
+            Task::none()
+        }
+        Message::CloseApproval => {
+            state.open_approval = None;
+            state.doc_name = None;
+            state.doc = DocState::None;
+            state.decision_error = None;
+            Task::none()
+        }
+        Message::Decide(id, approve) => {
+            let notes = state.notes.text().trim().to_string();
+            if !approve && notes.is_empty() {
+                state.decision_error = Some("Add a note explaining the rejection.".into());
+                return Task::none();
+            }
+            state.deciding = true;
+            state.decision_error = None;
+            let (actions, domain, token) =
+                (state.actions.clone(), state.domain.clone(), state.token.clone());
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::client::actions::send_decision(
+                            &domain, &token, &actions, id, approve, &notes,
+                        )
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+                },
+                Message::Decided,
+            )
+        }
+        Message::Decided(result) => {
+            state.deciding = false;
+            match result {
+                Ok(()) => {
+                    state.open_approval = None;
+                    state.notes = text_editor::Content::new();
+                    state.doc_name = None;
+                    state.doc = DocState::None;
+                }
+                Err(e) => state.decision_error = Some(e),
+            }
+            Task::none()
+        }
         Message::DocLoaded(name, result) => {
             // Ignore results for an action that is no longer in front.
             if state.doc_name.as_deref() == Some(name.as_str()) {
@@ -285,6 +380,15 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             let Some(button) = action.buttons.get(button_idx).cloned() else {
                 return Task::none();
             };
+            // Approve / Reject carry the reviewer's notes and go to the
+            // approval endpoint instead of the generic action result.
+            if let Some(id) = approval_id_of(&action.item) {
+                match button.command.as_str() {
+                    "approve" => return Task::done(Message::Decide(id, true)),
+                    "reject" => return Task::done(Message::Decide(id, false)),
+                    _ => {}
+                }
+            }
             state.reporting = Some(action.item.name.clone());
 
             let actions = state.actions.clone();
@@ -341,6 +445,10 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
             return document_popup(action, 0, state);
         }
         return action_popup(action, 0, &state.reporting);
+    }
+
+    if let Some(ap) = &state.open_approval {
+        return approval_screen(ap, state);
     }
 
     let s = &state.snapshot;
@@ -429,6 +537,16 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
                 }
             }
         }
+        Tab::Waiting => {
+            if state.approvals.is_empty() {
+                content = content.push(empty_waiting());
+            } else {
+                content = content.push(section("Waiting for your approval"));
+                for ap in state.approvals.iter() {
+                    content = content.push(approval_card(ap));
+                }
+            }
+        }
         Tab::Scheduled => {
             if state.scheduled_actions.is_empty() {
                 content = content.push(empty_scheduled());
@@ -464,6 +582,7 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
 fn tab_bar(active: &Tab) -> Element<'_, Message> {
     row![
         tab_button("Pending", Tab::Pending, active),
+        tab_button("Waiting Approval", Tab::Waiting, active),
         tab_button("Scheduled", Tab::Scheduled, active),
         tab_button("History", Tab::History, active),
     ]
@@ -481,6 +600,70 @@ fn empty_pending() -> Element<'static, Message> {
     .padding(20)
     .center_x(Length::Fill)
     .into()
+}
+
+fn empty_waiting() -> Element<'static, Message> {
+    container(
+        text("No documents are waiting for your approval")
+            .size(11)
+            .font(theme::MONO)
+            .color(theme::DIM()),
+    )
+    .padding(20)
+    .center_x(Length::Fill)
+    .into()
+}
+
+/// One policy/SOP in the "Waiting Approval" tab, with a button to open it.
+fn approval_card(ap: &ApprovalItem) -> Element<'_, Message> {
+    let kind = if ap.document_type == "Policy Document" { "Policy" } else { "SOP" };
+    let mut card = column![
+        text(&ap.title).size(13).font(theme::MONO).color(theme::TEXT()),
+        text(format!(
+            "{}{}",
+            kind,
+            if ap.version.is_empty() { String::new() } else { format!(" · v{}", ap.version) }
+        ))
+        .size(11)
+        .font(theme::MONO)
+        .color(theme::DIM()),
+        text(format!(
+            "Sent {}{}",
+            ap.requested_at.get(..10).unwrap_or(&ap.requested_at),
+            if ap.requested_by.is_empty() || ap.requested_by == "system" {
+                String::new()
+            } else {
+                format!(" by {}", ap.requested_by)
+            }
+        ))
+        .size(11)
+        .font(theme::MONO)
+        .color(theme::DIM()),
+    ]
+    .spacing(6);
+    if !ap.reminder_times.is_empty() {
+        card = card.push(
+            text(format!("Reminders daily at {}", ap.reminder_times.replace(',', ", ")))
+                .size(11)
+                .font(theme::MONO)
+                .color(theme::AMBER()),
+        );
+    }
+    card = card.push(
+        button(
+            text("Open and review")
+                .size(11)
+                .font(theme::MONO)
+                .color(theme::BRAND_INK()),
+        )
+        .style(theme::primary_button_style)
+        .on_press(Message::OpenApproval(ap.id)),
+    );
+    container(card)
+        .style(theme::tile_style)
+        .padding(12)
+        .width(Length::Fill)
+        .into()
 }
 
 fn empty_history() -> Element<'static, Message> {
@@ -766,6 +949,7 @@ fn document_popup<'a>(
     ]
     .spacing(4);
 
+    let is_approval = action.item.action_type == "Approve Document";
     let viewer: Element<'a, Message> = match &state.doc {
         DocState::Ready(doc) => doc.view(Message::DocScrolled, |_link| Message::NoOp),
         DocState::Failed(err) => column![
@@ -786,12 +970,13 @@ fn document_popup<'a>(
         .height(Length::Fill);
 
     let ready = matches!(state.doc, DocState::Ready(_));
-    let footer: Element<'a, Message> = if reporting {
+    let footer: Element<'a, Message> = if reporting || state.deciding {
         text("Reporting …").size(13).color(theme::AMBER()).into()
     } else {
         let mut buttons = row![].spacing(10);
         for (b_idx, btn_info) in action.buttons.iter().enumerate() {
-            let gated = btn_info.command == "accept" && !(ready && state.doc_read);
+            let gated = matches!(btn_info.command.as_str(), "accept" | "approve")
+                && !(ready && state.doc_read);
             let btn = button(text(&btn_info.label).size(13).color(if gated {
                 theme::DIM()
             } else {
@@ -807,7 +992,11 @@ fn document_popup<'a>(
             buttons = buttons.push(btn);
         }
         let hint = if ready && !state.doc_read {
-            "Scroll to the end of the document to enable Accept."
+            if is_approval {
+                "Scroll to the end of the document to enable Approve."
+            } else {
+                "Scroll to the end of the document to enable Accept."
+            }
         } else {
             ""
         };
@@ -816,8 +1005,104 @@ fn document_popup<'a>(
             .into()
     };
 
+    let mut layout = column![header, viewer].spacing(12).height(Length::Fill);
+    if is_approval {
+        layout = layout.push(notes_box(state));
+    }
+    layout = layout.push(footer);
+
+    container(layout)
+    .style(theme::root_style)
+    .padding(16)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+/// The reviewer's notes box (multi-line) with any decision error under it.
+fn notes_box(state: &State) -> Element<'_, Message> {
+    let mut col = column![
+        text("Your notes for the author").size(11).color(theme::DIM()),
+        text_editor(&state.notes)
+            .placeholder("Write your notes here — required when you reject")
+            .on_action(Message::NotesEdited)
+            .height(Length::Fixed(90.0)),
+    ]
+    .spacing(4);
+    if let Some(err) = &state.decision_error {
+        col = col.push(text(err.as_str()).size(11).color(theme::RED()));
+    }
+    col.into()
+}
+
+/// Full-window review of a document opened from the "Waiting Approval" tab.
+fn approval_screen<'a>(ap: &'a ApprovalItem, state: &'a State) -> Element<'a, Message> {
+    let header = row![
+        column![
+            text("Waiting for your approval").size(12).color(theme::AMBER()),
+            text(&ap.title).size(20).color(theme::TEXT()),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+        button(text("Back").size(12).color(theme::TEXT()))
+            .style(theme::button_style)
+            .on_press(Message::CloseApproval),
+    ];
+
+    let viewer: Element<'a, Message> = match &state.doc {
+        DocState::Ready(doc) => doc.view(Message::DocScrolled, |_link| Message::NoOp),
+        DocState::Failed(err) => column![
+            text(format!("Could not load the document: {err}"))
+                .size(13)
+                .color(theme::RED()),
+            button(text("Retry").size(13).color(theme::TEXT()))
+                .style(theme::button_style)
+                .on_press(Message::RetryDoc),
+        ]
+        .spacing(10)
+        .into(),
+        _ => document::loading_view("Loading document…", theme::DIM()),
+    };
+    let viewer = container(viewer)
+        .style(theme::tile_style)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let ready = matches!(state.doc, DocState::Ready(_)) && state.doc_read;
+    let footer: Element<'a, Message> = if state.deciding {
+        text("Sending your decision …").size(13).color(theme::AMBER()).into()
+    } else {
+        let approve = button(text("Approve").size(13).color(if ready {
+            theme::BRAND_INK()
+        } else {
+            theme::DIM()
+        }))
+        .style(if ready {
+            theme::primary_button_style
+        } else {
+            theme::button_style
+        })
+        .padding([8, 16])
+        .on_press_maybe(ready.then_some(Message::Decide(ap.id, true)));
+        let reject = button(text("Reject").size(13).color(theme::RED()))
+            .style(theme::button_style)
+            .padding([8, 16])
+            .on_press(Message::Decide(ap.id, false));
+        let hint = if !ready {
+            "Scroll to the end of the document to enable Approve."
+        } else {
+            ""
+        };
+        column![
+            row![approve, reject].spacing(10),
+            text(hint).size(11).color(theme::DIM())
+        ]
+        .spacing(6)
+        .into()
+    };
+
     container(
-        column![header, viewer, footer]
+        column![header, viewer, notes_box(state), footer]
             .spacing(12)
             .height(Length::Fill),
     )
