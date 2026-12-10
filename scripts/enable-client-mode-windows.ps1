@@ -47,8 +47,8 @@ if ($existingTask) {
     Start-Sleep -Seconds 1
 }
 
-$clientAction = New-ScheduledTaskAction -Execute $BinaryPath `
-    -Argument "--config `"$ConfigPath`" --mode client"
+$clientAction = New-ScheduledTaskAction -Execute "conhost.exe" `
+    -Argument "--headless `"$BinaryPath`" --config `"$ConfigPath`" --mode client"
 $clientTrigger = New-ScheduledTaskTrigger -AtLogon
 # Any user's logon starts the task as that user.
 $clientPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited

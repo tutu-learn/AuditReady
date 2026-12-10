@@ -171,8 +171,9 @@ try {
         Start-Sleep -Seconds 1
     }
 
-    $action = New-ScheduledTaskAction -Execute (Join-Path $InstallDir "auditready.exe") `
-        -Argument "--config `"$ConfigPath`""
+    # conhost --headless: no terminal window (see Set-HiddenLaunch in update-windows.ps1).
+    $action = New-ScheduledTaskAction -Execute "conhost.exe" `
+        -Argument "--headless `"$(Join-Path $InstallDir "auditready.exe")`" --config `"$ConfigPath`""
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" `
         -LogonType ServiceAccount -RunLevel Highest
@@ -204,8 +205,8 @@ try {
             Start-Sleep -Seconds 1
         }
 
-        $clientAction = New-ScheduledTaskAction -Execute (Join-Path $InstallDir "auditready.exe") `
-            -Argument "--config `"$ConfigPath`" --mode client"
+        $clientAction = New-ScheduledTaskAction -Execute "conhost.exe" `
+            -Argument "--headless `"$(Join-Path $InstallDir "auditready.exe")`" --config `"$ConfigPath`" --mode client"
         $clientTrigger = New-ScheduledTaskTrigger -AtLogon
         # Any user's logon starts the task as that user.
         $clientPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
@@ -221,6 +222,10 @@ try {
         Register-ScheduledTask -TaskName $ClientTaskName `
             -Action $clientAction -Trigger $clientTrigger -Principal $clientPrincipal -Settings $clientSettings -Force | Out-Null
         Write-Host "Registered per-user client task $ClientTaskName (starts at each user logon)."
+        # The AtLogon trigger only fires at the next logon: start it now so the
+        # tray icon appears for the user who is signed in.
+        Start-ScheduledTask -TaskName $ClientTaskName
+        Write-Host "Started $ClientTaskName."
         Write-Host "A tray icon appears in the notification area for the logged-in user;"
         Write-Host "click it to open the stats dashboard. A connection-lost popup shows"
         Write-Host "if the backend is unreachable for 10 continuous minutes."

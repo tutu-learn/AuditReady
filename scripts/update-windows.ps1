@@ -46,9 +46,24 @@ if (-not $env:AUDITREADY_UPDATE_DETACHED -and ($parentName -eq "auditready" -or 
         -ArgumentList "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"" `
         -WindowStyle Hidden `
         -RedirectStandardOutput $logFile `
-        -RedirectStandardError $logFile
+        -RedirectStandardError ($logFile + ".err")
     Write-Host "AuditReady update detached; log: $logFile"
     exit 0
+}
+
+# Windows Task Scheduler gives a console program a visible terminal window.
+# Launch the agent through a headless conhost instead so nothing ever appears
+# (conhost --headless: Windows 10 1809+ / Server 2019+). Idempotent: tasks that
+# already use it are left alone; this also repairs tasks made by older scripts.
+function Set-HiddenLaunch([string]$Name) {
+    $t = Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    if (-not $t) { return }
+    $a = $t.Actions[0]
+    if ($a.Execute -imatch 'conhost' -or $a.Execute -notmatch 'auditready\.exe$') { return }
+    $na = New-ScheduledTaskAction -Execute "conhost.exe" `
+        -Argument ('--headless "{0}" {1}' -f $a.Execute, $a.Arguments)
+    Set-ScheduledTask -TaskName $Name -Action $na | Out-Null
+    Write-Host "Repaired $Name to launch without a console window."
 }
 
 $Repo = "tutu-learn/AuditReady"
@@ -119,6 +134,9 @@ try {
         }
     }
 
+    Set-HiddenLaunch $TaskName
+    Set-HiddenLaunch "AuditReady-Client"
+
     # Stopping the task is asynchronous and best-effort: kill any lingering
     # agent processes, then wait for the file lock on the executable to be
     # released before overwriting it.
@@ -175,12 +193,34 @@ try {
     }
 
     # The process kill above also stops the per-user client-mode agent, whose
-    # task only triggers AtLogon — without this it stays down until re-login.
+    # task only triggers AtLogon — without a restart it stays down (no tray
+    # icon) until the next logon. Packages installed through the store never ran
+    # install-windows.ps1 -ClientMode, so create the task when it is missing on
+    # a workstation (ProductType 1; servers are left alone), then start it.
     $clientTaskName = "AuditReady-Client"
+    $ConfigPath = Join-Path $ConfigDir "appsettings.json"
+    $isWorkstation = (Get-CimInstance Win32_OperatingSystem).ProductType -eq 1
+    if (-not (Get-ScheduledTask -TaskName $clientTaskName -ErrorAction SilentlyContinue) `
+            -and $isWorkstation -and (Test-Path $ConfigPath)) {
+        $clientAction = New-ScheduledTaskAction -Execute "conhost.exe" `
+            -Argument "--headless `"$BinaryPath`" --config `"$ConfigPath`" --mode client"
+        $clientTrigger = New-ScheduledTaskTrigger -AtLogon
+        $clientPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
+        $clientSettings = New-ScheduledTaskSettingsSet `
+            -AllowStartIfOnBatteries `
+            -DontStopIfGoingOnBatteries `
+            -MultipleInstances IgnoreNew `
+            -RestartCount 3 `
+            -RestartInterval (New-TimeSpan -Minutes 1) `
+            -ExecutionTimeLimit ([TimeSpan]::Zero)
+        Register-ScheduledTask -TaskName $clientTaskName `
+            -Action $clientAction -Trigger $clientTrigger -Principal $clientPrincipal -Settings $clientSettings -Force | Out-Null
+        Write-Host "  Client: registered $clientTaskName (it was missing)."
+    }
     if (Get-ScheduledTask -TaskName $clientTaskName -ErrorAction SilentlyContinue) {
         Start-ScheduledTask -TaskName $clientTaskName
-        Write-Host "  Client: $clientTaskName restarted."
-        Write-Host "  Its tray icon should reappear in the notification area within a few seconds."
+        Write-Host "  Client: $clientTaskName started."
+        Write-Host "  Its tray icon should appear in the notification area within a few seconds."
     }
 } finally {
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue

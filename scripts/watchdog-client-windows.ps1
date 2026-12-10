@@ -83,7 +83,7 @@ if ($RegisterTask) {
     if ($PSBoundParameters.ContainsKey('LogPath')) {
         $argList += " -LogPath `"$LogPath`""
     }
-    $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argList
+    $action = New-ScheduledTaskAction -Execute "conhost.exe" -Argument ("--headless powershell.exe " + $argList)
     $trigger = New-ScheduledTaskTrigger -AtLogon
     $principal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet `

@@ -54,7 +54,7 @@ if (-not $env:AUDITREADY_UPDATE_DETACHED -and ($parentName -eq "auditready" -or 
         -ArgumentList "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"" `
         -WindowStyle Hidden `
         -RedirectStandardOutput $logFile `
-        -RedirectStandardError $logFile
+        -RedirectStandardError ($logFile + ".err")
     Write-Host "AuditReady client update detached; log: $logFile"
     exit 0
 }
@@ -155,8 +155,8 @@ try {
         Start-Sleep -Seconds 1
     }
 
-    $clientAction = New-ScheduledTaskAction -Execute $BinaryPath `
-        -Argument "--config `"$ConfigPath`" --mode client"
+    $clientAction = New-ScheduledTaskAction -Execute "conhost.exe" `
+        -Argument "--headless `"$BinaryPath`" --config `"$ConfigPath`" --mode client"
     $clientTrigger = New-ScheduledTaskTrigger -AtLogon
     $clientPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
     $clientSettings = New-ScheduledTaskSettingsSet `
