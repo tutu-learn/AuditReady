@@ -294,8 +294,10 @@ Install client mode alongside the regular agent:
   This creates an `AuditReady-Client-Watchdog` task that restarts the client
   whenever it dies and logs to `%LOCALAPPDATA%\AuditReady\client-watchdog.log`.
 
-  To update or repair just the client-mode binary and task without touching the
-  main agent, run `update-client-windows.ps1`:
+  To update or repair just the client-mode binary and task, run
+  `update-client-windows.ps1`. It briefly stops and restarts the main agent too,
+  because Windows locks the running `.exe`, but leaves its settings and
+  configuration untouched:
 
   ```powershell
   Invoke-WebRequest `

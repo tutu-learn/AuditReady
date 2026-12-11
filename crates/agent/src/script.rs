@@ -3,6 +3,7 @@
 //! Runs a bash/PowerShell script in a temp file, captures combined stdout+stderr,
 //! and reports progress pings with a live output tail while the script runs.
 
+use crate::cmd::CommandExtNoWindow;
 use anyhow::Context;
 use chrono::Utc;
 use std::time::Duration;
@@ -117,6 +118,11 @@ pub fn run_script(
             .stdout(log.0)
             .stderr(log.1)
             .env("DEBIAN_FRONTEND", "noninteractive");
+        // The agent usually runs headless (Task Scheduler / LaunchAgent), so
+        // without CREATE_NO_WINDOW every PowerShell script pushed from the
+        // server pops a visible console — and on Windows 11 Windows Terminal
+        // hosts it as a new tab that stays open for the whole script.
+        cmd.no_window();
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

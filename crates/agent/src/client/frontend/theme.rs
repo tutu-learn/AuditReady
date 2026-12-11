@@ -43,6 +43,7 @@ fn system_prefers_dark() -> bool {
 
 #[cfg(windows)]
 fn system_prefers_dark() -> bool {
+    use crate::cmd::CommandExtNoWindow;
     std::process::Command::new("reg")
         .args([
             "query",
@@ -50,6 +51,9 @@ fn system_prefers_dark() -> bool {
             "/v",
             "AppsUseLightTheme",
         ])
+        // The tray UI is a windowless process; without this the registry query
+        // flashes a console over the desktop while the app starts.
+        .no_window()
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("0x0"))
         .unwrap_or(false)

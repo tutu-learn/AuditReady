@@ -143,7 +143,14 @@ while ($true) {
             Write-Log "Client task $ClientTaskName is not running (state: $($task.State), result: $($info.LastTaskResult)). Restarting..."
             Stop-ScheduledTask -TaskName $ClientTaskName -ErrorAction SilentlyContinue
             Start-Sleep -Seconds 2
-            Start-ScheduledTask -TaskName $ClientTaskName
+            try {
+                Start-ScheduledTask -TaskName $ClientTaskName -ErrorAction Stop
+            } catch {
+                # A task registered by an administrator cannot always be run by
+                # a limited user via the ScheduledTasks module; schtasks /Run
+                # uses the task's own security context.
+                & schtasks.exe /Run /TN $ClientTaskName *> $null
+            }
             $lastRestarts.Add((Get-Date))
             Write-Log "Restarted $ClientTaskName."
             $consecutiveFailures = 0

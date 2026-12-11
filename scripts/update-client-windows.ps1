@@ -5,7 +5,9 @@
 .DESCRIPTION
     Downloads the latest (or a specific) AuditReady release, replaces the
     binary and helper scripts, repairs the per-user AuditReady-Client scheduled
-    task, and restarts it. Does not touch the main AuditReady agent task.
+    task, and restarts it. The main AuditReady task is stopped and started again
+    too - Windows keeps the running .exe locked - but its settings and
+    configuration are left untouched.
 
 .PARAMETER Version
     Release tag to install (default: latest).
@@ -18,6 +20,10 @@
 
 .PARAMETER ClientTaskName
     Name of the per-user client scheduled task (default: AuditReady-Client).
+
+.PARAMETER MainTaskName
+    Name of the main agent scheduled task (default: AuditReady). Only used to
+    stop/start it around the binary replacement.
 
 .PARAMETER RegisterWatchdog
     Also register the watchdog-client-windows.ps1 watchdog task so the client
@@ -37,26 +43,91 @@ param(
     [string]$InstallDir = "C:\Program Files\AuditReady",
     [string]$ConfigDir = "C:\ProgramData\AuditReady",
     [string]$ClientTaskName = "AuditReady-Client",
-    [switch]$RegisterWatchdog
+    [string]$MainTaskName = "AuditReady",
+    [switch]$RegisterWatchdog,
+    [switch]$Detached
 )
 
 $ErrorActionPreference = "Stop"
 
-# If launched by the running AuditReady agent, re-run detached so the update
-# survives the scheduled task/process being stopped while the binary is replaced.
+# Relaunch this update hidden and outside the calling agent's process tree.
+# Task Scheduler ends a task by terminating its whole job object, so an update
+# started from the client agent was killed at its own Stop-ScheduledTask: the
+# binary was replaced, the client stayed stopped, and only a reboot brought the
+# tray app back. Win32_Process.Create launches outside that job object;
+# conhost --headless keeps the console hidden because Windows Terminal ignores
+# -WindowStyle Hidden.
+function Start-DetachedUpdate {
+    param([string]$LogFile)
+
+    $logDir = Split-Path $LogFile -Parent
+    New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+
+    # The agent runs script jobs from a temp file that it deletes as soon as
+    # this process exits, so detach onto a private copy.
+    $scriptDir = Join-Path $logDir "updates"
+    New-Item -ItemType Directory -Path $scriptDir -Force | Out-Null
+    Get-ChildItem -Path $scriptDir -Filter "*.ps1" -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-2) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $copy = Join-Path $scriptDir ("{0}-{1}.ps1" -f `
+        [IO.Path]::GetFileNameWithoutExtension($PSCommandPath), [guid]::NewGuid().ToString("N"))
+    Copy-Item -LiteralPath $PSCommandPath -Destination $copy -Force
+
+    $psArgs = @(
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", "`"$copy`"", "-Detached"
+    )
+    $inner = "--headless powershell.exe " + ($psArgs -join " ")
+    try {
+        $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+            CommandLine      = "conhost.exe $inner"
+            CurrentDirectory = (Split-Path $PSCommandPath -Parent)
+        }
+        if ($result.ReturnValue -ne 0) {
+            throw "Win32_Process.Create returned $($result.ReturnValue)"
+        }
+    } catch {
+        # Last resort when the WMI provider is unavailable on this machine.
+        Start-Process -FilePath "conhost.exe" -ArgumentList $inner -WindowStyle Hidden
+    }
+
+    Write-Host "AuditReady client update detached; log: $LogFile"
+}
+
+# Start a task and confirm it actually reached Running. Start-ScheduledTask
+# returns before the process exists and can fail for a task whose Run-As is the
+# Users group, so fall back to schtasks /Run rather than leaving the app down
+# until the next logon.
+function Start-AuditReadyTask {
+    param([string]$Name)
+
+    if (-not (Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue)) { return }
+    try {
+        Start-ScheduledTask -TaskName $Name -ErrorAction Stop
+    } catch {
+        Write-Host "  $Name : Start-ScheduledTask failed ($($_.Exception.Message)); retrying with schtasks /Run."
+        & schtasks.exe /Run /TN $Name *> $null
+    }
+    for ($i = 0; $i -lt 10; $i++) {
+        Start-Sleep -Seconds 1
+        if ((Get-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue).State -eq "Running") { return }
+    }
+    Write-Warning "$Name did not start; it will run at the next logon. Check Get-ScheduledTaskInfo $Name."
+}
+
 $parentPid = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
 $parentName = (Get-Process -Id $parentPid -ErrorAction SilentlyContinue).ProcessName
-if (-not $env:AUDITREADY_UPDATE_DETACHED -and ($parentName -eq "auditready" -or -not [Environment]::UserInteractive)) {
-    $env:AUDITREADY_UPDATE_DETACHED = "1"
+if (-not $Detached -and ($parentName -eq "auditready" -or -not [Environment]::UserInteractive)) {
     $logFile = Join-Path $env:ProgramData "AuditReady\update-client.log"
-    New-Item -ItemType Directory -Path (Split-Path $logFile) -Force | Out-Null
-    Start-Process -FilePath "powershell.exe" `
-        -ArgumentList "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"" `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $logFile `
-        -RedirectStandardError ($logFile + ".err")
-    Write-Host "AuditReady client update detached; log: $logFile"
+    Start-DetachedUpdate -LogFile $logFile
     exit 0
+}
+if ($Detached) {
+    # No console to write to: record the detached run for later diagnosis.
+    try {
+        Start-Transcript -Path (Join-Path $env:ProgramData "AuditReady\update-client.log") -Append | Out-Null
+    } catch {}
 }
 
 $Repo = "tutu-learn/AuditReady"
@@ -92,9 +163,16 @@ try {
     $ExtractedDir = Join-Path $TmpDir "auditready"
 
     # Stop the client scheduled task before replacing the running executable.
+    # The main AuditReady task runs the same .exe, so it must be stopped too:
+    # Windows keeps the image locked and the copy would fail otherwise. It is
+    # started again below, so this is still a client-focused update.
     $clientTask = Get-ScheduledTask -TaskName $ClientTaskName -ErrorAction SilentlyContinue
     if ($clientTask) {
         Stop-ScheduledTask -TaskName $ClientTaskName -ErrorAction SilentlyContinue
+    }
+    $mainTask = Get-ScheduledTask -TaskName $MainTaskName -ErrorAction SilentlyContinue
+    if ($mainTask) {
+        Stop-ScheduledTask -TaskName $MainTaskName -ErrorAction SilentlyContinue
     }
 
     # Stopping the task is asynchronous and best-effort: kill any lingering
@@ -171,7 +249,12 @@ try {
         -Action $clientAction -Trigger $clientTrigger -Principal $clientPrincipal -Settings $clientSettings -Force | Out-Null
 
     # Start it immediately for the currently logged-in user.
-    Start-ScheduledTask -TaskName $ClientTaskName
+    Start-AuditReadyTask -Name $ClientTaskName
+
+    # Bring the main agent back too - it was stopped only to unlock the binary.
+    if ($mainTask) {
+        Start-AuditReadyTask -Name $MainTaskName
+    }
 
     Write-Host ""
     Write-Host "AuditReady client mode $Version is installed and running."
@@ -186,5 +269,10 @@ try {
         }
     }
 } finally {
+    # Never return with the agent down because the update failed half-way: the
+    # main task is stopped before the binary is replaced, so make sure both the
+    # client and the main task are running again on success *and* on error.
+    Start-AuditReadyTask -Name $ClientTaskName
+    Start-AuditReadyTask -Name $MainTaskName
     Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
