@@ -31,6 +31,9 @@ pub enum Message {
     SwitchTab(Tab),
     ActionButtonPressed(usize, usize),
     ActionReported(String, Result<(), String>),
+    /// Open a notification's document in the full-window reader.
+    OpenAction(String),
+    CloseAction,
     /// Policy document finished downloading/rendering for the named action.
     DocLoaded(String, Result<Loaded, String>),
     /// Vertical scroll position of the document viewer (0.0..=1.0).
@@ -78,6 +81,9 @@ pub struct State {
     history_actions: Vec<HistoryAction>,
     reporting: Option<String>,
     last_action_count: usize,
+    last_approval_count: usize,
+    /// Name of the notification whose document is open in the full-window reader.
+    open_action: Option<String>,
     current_tab: Tab,
     doc_name: Option<String>,
     doc: DocState,
@@ -136,6 +142,8 @@ fn boot(
         history_actions: Vec::new(),
         reporting: None,
         last_action_count: 0,
+        last_approval_count: 0,
+        open_action: None,
         current_tab: Tab::Pending,
         doc_name: None,
         doc: DocState::None,
@@ -184,26 +192,41 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.scheduled_actions = action_state.scheduled;
             state.history_actions = action_state.history;
             state.approvals = action_state.approvals;
+            let new_approvals = state.approvals.len();
+            let approvals_up = new_approvals > state.last_approval_count;
+            state.last_approval_count = new_approvals;
             // A request that was decided elsewhere (or superseded) disappears.
             if let Some(open) = &state.open_approval {
                 if !state.approvals.iter().any(|a| a.id == open.id) && !state.deciding {
                     state.open_approval = None;
                 }
             }
+            // Close the reader when its notification was handled elsewhere.
+            if let Some(open) = &state.open_action {
+                if !state.pending_actions.iter().any(|a| &a.item.name == open) {
+                    state.open_action = None;
+                }
+            }
 
-            // Start downloading the policy document of the front action (once
-            // per action); drop any stale document when it's gone.
+            // Start downloading the document that is open: the approval under
+            // review first, then a notification the user asked to read.
             let mut doc_task = Task::none();
             let front = state
-                .pending_actions
-                .first()
-                .map(|a| (a.item.name.clone(), document_url(a)))
+                .open_approval
+                .as_ref()
+                .map(|ap| {
+                    (
+                        format!("approval:{}", ap.id),
+                        Some(ap.document_url.clone()).filter(|u| !u.is_empty()),
+                    )
+                })
                 .or_else(|| {
-                    state.open_approval.as_ref().map(|ap| {
-                        (
-                            format!("approval:{}", ap.id),
-                            Some(ap.document_url.clone()).filter(|u| !u.is_empty()),
-                        )
+                    state.open_action.as_ref().and_then(|name| {
+                        state
+                            .pending_actions
+                            .iter()
+                            .find(|a| &a.item.name == name)
+                            .map(|a| (a.item.name.clone(), document_url(a)))
                     })
                 });
             match front {
@@ -236,26 +259,31 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
 
-            // Force a native modal alert when new pending actions arrive, then
-            // bring the dashboard to the front. This mirrors the
-            // connection-lost/restored alerts and shows above other apps even
-            // when the dashboard is already open but hidden/minimized.
-            if new_count > state.last_action_count && state.reporting.is_none() {
-                state.last_action_count = new_count;
-                if let Some(action) = state.pending_actions.first() {
-                    let title = action.item.title.clone();
-                    // Open/focus the dashboard window and show the native modal
-                    // at the same time, so a window pops up immediately and the
-                    // dialog sits on top of it.
-                    return Task::batch([
-                        doc_task,
-                        Task::done(Message::OpenDashboard),
-                        Task::perform(action_alert(title), |_| Message::NoOp),
-                    ]);
-                }
+            // A document sent for approval is important enough to force a
+            // native modal — but only once per new request, never for each
+            // item in a bulk policy push. New notifications still bring the
+            // dashboard forward the first time something arrives, then stay
+            // in the Notifications tab.
+            let was_quiet = state.last_action_count == 0;
+            let notifications_up = new_count > state.last_action_count;
+            state.last_action_count = new_count;
+
+            if approvals_up && state.reporting.is_none() {
+                let title = state
+                    .approvals
+                    .first()
+                    .map(|ap| format!("“{}” is waiting for your approval.", ap.title))
+                    .unwrap_or_else(|| "A document is waiting for your approval.".to_string());
+                return Task::batch([
+                    doc_task,
+                    Task::done(Message::OpenDashboard),
+                    Task::perform(action_alert(title), |_| Message::NoOp),
+                ]);
+            }
+
+            if notifications_up && was_quiet {
                 return Task::batch([doc_task, Task::done(Message::OpenDashboard)]);
             }
-            state.last_action_count = new_count;
 
             doc_task
         }
@@ -265,6 +293,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::OpenApproval(id) => {
+            state.open_action = None;
             state.open_approval = state.approvals.iter().find(|a| a.id == id).cloned();
             state.notes = text_editor::Content::new();
             state.decision_error = None;
@@ -277,7 +306,24 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             state.open_approval = None;
             state.doc_name = None;
             state.doc = DocState::None;
+            state.doc_read = false;
             state.decision_error = None;
+            Task::none()
+        }
+        Message::OpenAction(name) => {
+            state.open_approval = None;
+            state.open_action = Some(name);
+            // Force a (re)download of the document for this notification.
+            state.doc_name = None;
+            state.doc = DocState::None;
+            state.doc_read = false;
+            Task::none()
+        }
+        Message::CloseAction => {
+            state.open_action = None;
+            state.doc_name = None;
+            state.doc = DocState::None;
+            state.doc_read = false;
             Task::none()
         }
         Message::Decide(id, approve) => {
@@ -436,19 +482,23 @@ fn subscription(_state: &State) -> Subscription<Message> {
 }
 
 fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
-    // When pending actions exist, show the action popup fullscreen so the user
-    // sees and responds to the action immediately. The normal dashboard is
-    // accessible once all pending actions are cleared or via the history view
-    // when no actions are pending.
-    if let Some(action) = state.pending_actions.first() {
-        if document_url(action).is_some() {
-            return document_popup(action, 0, state);
-        }
-        return action_popup(action, 0, &state.reporting);
-    }
-
+    // The dashboard is always the home screen. Opening a notification or an
+    // approval request replaces it until the user goes Back.
     if let Some(ap) = &state.open_approval {
         return approval_screen(ap, state);
+    }
+    if let Some(name) = &state.open_action {
+        if let Some((idx, action)) = state
+            .pending_actions
+            .iter()
+            .enumerate()
+            .find(|(_, a)| &a.item.name == name)
+        {
+            if document_url(action).is_some() {
+                return document_popup(action, idx, state);
+            }
+            return action_popup(action, idx, &state.reporting);
+        }
     }
 
     let s = &state.snapshot;
@@ -524,14 +574,18 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
             .spacing(10),
         );
 
-    content = content.push(tab_bar(&state.current_tab));
+    content = content.push(tab_bar(
+        &state.current_tab,
+        state.pending_actions.len(),
+        state.approvals.len(),
+    ));
 
     match state.current_tab {
         Tab::Pending => {
             if state.pending_actions.is_empty() {
                 content = content.push(empty_pending());
             } else {
-                content = content.push(section("Pending actions"));
+                content = content.push(section("Notifications"));
                 for (a_idx, action) in state.pending_actions.iter().enumerate() {
                     content = content.push(action_card(action, a_idx, &state.reporting));
                 }
@@ -541,7 +595,7 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
             if state.approvals.is_empty() {
                 content = content.push(empty_waiting());
             } else {
-                content = content.push(section("Waiting for your approval"));
+                content = content.push(section("Needs approval"));
                 for ap in state.approvals.iter() {
                     content = content.push(approval_card(ap));
                 }
@@ -579,20 +633,29 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
     .into()
 }
 
-fn tab_bar(active: &Tab) -> Element<'_, Message> {
+fn tab_bar(active: &Tab, notifications: usize, approvals: usize) -> Element<'_, Message> {
     row![
-        tab_button("Pending", Tab::Pending, active),
-        tab_button("Waiting Approval", Tab::Waiting, active),
-        tab_button("Scheduled", Tab::Scheduled, active),
-        tab_button("History", Tab::History, active),
+        tab_button(tab_label("Notifications", notifications), Tab::Pending, active),
+        tab_button(tab_label("Needs approval", approvals), Tab::Waiting, active),
+        tab_button("Scheduled".to_string(), Tab::Scheduled, active),
+        tab_button("History".to_string(), Tab::History, active),
     ]
     .spacing(8)
     .into()
 }
 
+/// Tab caption with a count, so a busy queue is visible before you open it.
+fn tab_label(name: &str, count: usize) -> String {
+    if count == 0 {
+        name.to_string()
+    } else {
+        format!("{name} ({count})")
+    }
+}
+
 fn empty_pending() -> Element<'static, Message> {
     container(
-        text("No pending actions")
+        text("No notifications")
             .size(11)
             .font(theme::MONO)
             .color(theme::DIM()),
@@ -604,7 +667,7 @@ fn empty_pending() -> Element<'static, Message> {
 
 fn empty_waiting() -> Element<'static, Message> {
     container(
-        text("No documents are waiting for your approval")
+        text("Nothing needs your approval")
             .size(11)
             .font(theme::MONO)
             .color(theme::DIM()),
@@ -731,7 +794,7 @@ fn scheduled_card(action: &PendingAction) -> Element<'_, Message> {
     .into()
 }
 
-fn tab_button<'a>(label: &'a str, tab: Tab, active: &'a Tab) -> Element<'a, Message> {
+fn tab_button(label: String, tab: Tab, active: &Tab) -> Element<'static, Message> {
     let color = if active == &tab {
         theme::CYAN()
     } else {
@@ -797,6 +860,18 @@ fn action_card<'a>(
             buttons = buttons.push(btn);
         }
         card = card.push(buttons);
+        if document_url(action).is_some() {
+            card = card.push(
+                button(
+                    text("Read document")
+                        .size(11)
+                        .font(theme::MONO)
+                        .color(theme::TEXT()),
+                )
+                .style(theme::button_style)
+                .on_press(Message::OpenAction(action.item.name.clone())),
+            );
+        }
     }
 
     container(card)
@@ -919,6 +994,13 @@ fn action_popup<'a>(
         body = body.push(buttons);
     }
 
+    body = body.push(
+        button(text("Back").size(12).font(theme::MONO).color(theme::TEXT()))
+            .style(theme::button_style)
+            .padding([6, 14])
+            .on_press(Message::CloseAction),
+    );
+
     let popup = container(body)
         .style(theme::tile_style)
         .padding(28)
@@ -943,11 +1025,17 @@ fn document_popup<'a>(
 ) -> Element<'a, Message> {
     let reporting = state.reporting.as_deref() == Some(action.item.name.as_str());
 
-    let header = column![
-        text("Action required").size(12).color(theme::AMBER()),
-        text(&action.item.title).size(20).color(theme::TEXT()),
-    ]
-    .spacing(4);
+    let header = row![
+        column![
+            text("Action required").size(12).color(theme::AMBER()),
+            text(&action.item.title).size(20).color(theme::TEXT()),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+        button(text("Back").size(12).color(theme::TEXT()))
+            .style(theme::button_style)
+            .on_press(Message::CloseAction),
+    ];
 
     let is_approval = action.item.action_type == "Approve Document";
     let viewer: Element<'a, Message> = match &state.doc {
@@ -1039,7 +1127,7 @@ fn notes_box(state: &State) -> Element<'_, Message> {
 fn approval_screen<'a>(ap: &'a ApprovalItem, state: &'a State) -> Element<'a, Message> {
     let header = row![
         column![
-            text("Waiting for your approval").size(12).color(theme::AMBER()),
+            text("Needs approval").size(12).color(theme::AMBER()),
             text(&ap.title).size(20).color(theme::TEXT()),
         ]
         .spacing(4)
