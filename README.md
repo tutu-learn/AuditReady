@@ -116,7 +116,8 @@ The installer will:
 
 - Detect your architecture (`x86_64` or `arm64`) and download the latest
   release binary.
-- Install `auditready`, `auditready-restart`, and `auditready-update` helpers to `/usr/local/bin`.
+- Install `auditready`, `auditready-restart`, `auditready-update`, and the
+  client updater `auditready-update-client` to `/usr/local/bin`.
 - Prompt for the backend domain and agent token, and write the configuration
   to `/etc/auditready/appsettings.json` (mode `600`).
 - Create, load, and start the `com.auditready.agent` LaunchDaemon as root.
@@ -135,6 +136,15 @@ sudo MODE=client ./install-macos.sh
 
 The client-mode installer additionally installs the `auditready-update-client`
 helper and registers the `com.auditready.client` LaunchAgent.
+
+A client-only install does not need admin rights. Drop `sudo` and the same
+command installs the binary, helpers, and config under the user's own folders
+(`~/Applications/AuditReady`, `~/Library/Application Support/AuditReady`) with
+the LaunchAgent in `~/Library/LaunchAgents`:
+
+```bash
+DOMAIN=api.example.com TOKEN=abc123 MODE=client ./install-macos.sh
+```
 
 Paste capture (Cmd+V) requires the Accessibility permission granted to
 `/usr/local/bin/auditready` under **System Settings → Privacy & Security →
@@ -183,6 +193,20 @@ auditready service uninstall|start|stop
 `enrollment.json` contains only the Sebrus URL, a 15-minute ticket, the app
 name and a machine id. It is deleted after a successful exchange. Raw tokens
 are written `0600` into `appsettings.json` and are never logged.
+
+Updating a Thruster-installed client works the same way as on Windows: the
+updater reads the binary and config paths from the user's
+`~/Library/LaunchAgents/com.auditready.client.plist`, replaces the binary
+atomically, and restarts the LaunchAgent (registering it again if it was
+missing). It re-runs detached in a new session first, so restarting the agent
+cannot kill the update halfway. Run it as the logged-in user — no sudo:
+
+```bash
+~/Applications/AuditReady/update-client-macos.sh
+```
+
+`update-macos.sh` detects a machine that has only a per-user client and hands
+over to the same client update path.
 
 ### Build from source
 
@@ -468,13 +492,24 @@ sudo launchctl bootout "gui/${CONSOLE_UID}" /Library/LaunchAgents/com.auditready
 
 # Update only the client agent (keeps config, restarts the per-user LaunchAgent)
 sudo auditready-update-client
-# or fetch the script directly:
+# or fetch the script directly (add sudo for a system-wide client):
 curl -fsSL -o update-client-macos.sh https://raw.githubusercontent.com/tutu-learn/AuditReady/main/scripts/update-client-macos.sh
 chmod +x update-client-macos.sh
 sudo ./update-client-macos.sh     # or: sudo VERSION=<tag> ./update-client-macos.sh
 ```
 
-`sudo auditready-update` also restarts the client agent when it is installed.
+For a per-user client install (Thruster, or `MODE=client` without sudo) run the
+updater as that user without `sudo`; it finds the paths in
+`~/Library/LaunchAgents/com.auditready.client.plist`:
+
+```bash
+~/Applications/AuditReady/update-client-macos.sh
+~/Applications/AuditReady/restart-macos.sh
+```
+
+`sudo auditready-update` also restarts the client agent when it is installed,
+whether it lives in `/Library/LaunchAgents` or in a user's
+`~/Library/LaunchAgents`.
 
 ## Uninstall (macOS)
 
@@ -485,7 +520,9 @@ sudo ./uninstall-macos.sh
 ```
 
 This removes the LaunchDaemon, LaunchAgent, binaries, helper scripts, and
-`/etc/auditready`.
+`/etc/auditready`. Run the same script without `sudo` to remove a per-user
+client install (`~/Applications/AuditReady`, its LaunchAgent, and its config);
+Thruster-managed installs are removed from Thruster.
 
 ## Uninstall (Linux)
 

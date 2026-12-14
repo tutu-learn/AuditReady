@@ -97,9 +97,10 @@ jobs:
           else
             # macOS target: bundle the helper scripts so install-macos.sh /
             # update-macos.sh can install them as auditready-restart /
-            # auditready-update.
+            # auditready-update / auditready-update-client.
             cp scripts/restart-macos.sh dist/auditready/
             cp scripts/update-macos.sh dist/auditready/
+            cp scripts/update-client-macos.sh dist/auditready/
           fi
           cd dist
           7z a ../auditready-${{ matrix.target }}.zip auditready

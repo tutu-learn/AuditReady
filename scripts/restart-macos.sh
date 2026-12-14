@@ -1,19 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Restart the AuditReady agent LaunchDaemon on macOS.
+# Restart the AuditReady agent on macOS.
 #
-# Usage:
+# System install (root daemon + system client):
 #   sudo auditready-restart
-#   auditready-restart    (if root)
+#
+# Per-user client install (Thruster, or MODE=client without sudo):
+#   restart-macos.sh          (no sudo)
 
 PLIST_LABEL="com.auditready.agent"
 PLIST_PATH="/Library/LaunchDaemons/${PLIST_LABEL}.plist"
+CLIENT_PLIST_LABEL="com.auditready.client"
 
-# Controlling system LaunchDaemons requires root.
+# Per-user client: restart this user's LaunchAgent and nothing else.
 if [ "$EUID" -ne 0 ]; then
-    echo "This script must be run as root (try with sudo)." >&2
-    exit 1
+    USER_PLIST="$HOME/Library/LaunchAgents/${CLIENT_PLIST_LABEL}.plist"
+    if [ ! -f "$USER_PLIST" ]; then
+        echo "No per-user client agent at ${USER_PLIST}." >&2
+        echo "The system agent needs sudo: sudo auditready-restart" >&2
+        exit 1
+    fi
+    UID_NOW=$(id -u)
+    if launchctl print "gui/${UID_NOW}/${CLIENT_PLIST_LABEL}" >/dev/null 2>&1; then
+        launchctl kickstart -k "gui/${UID_NOW}/${CLIENT_PLIST_LABEL}"
+    else
+        launchctl bootstrap "gui/${UID_NOW}" "$USER_PLIST"
+        launchctl enable "gui/${UID_NOW}/${CLIENT_PLIST_LABEL}" >/dev/null 2>&1 || true
+        launchctl kickstart -k "gui/${UID_NOW}/${CLIENT_PLIST_LABEL}"
+    fi
+    echo "AuditReady client agent restarted for $(id -un)."
+    echo "  Logs: tail -f \"\$HOME/Library/Application Support/AuditReady/auditready-client.log\""
+    exit 0
 fi
 
 if [ ! -f "$PLIST_PATH" ]; then
@@ -34,7 +52,6 @@ echo "  Status: sudo launchctl list ${PLIST_LABEL}"
 echo "  Logs:   sudo tail -f /etc/auditready/auditready.log"
 
 # Also restart the per-user client-mode LaunchAgent when it is installed.
-CLIENT_PLIST_LABEL="com.auditready.client"
 CLIENT_PLIST_PATH="/Library/LaunchAgents/${CLIENT_PLIST_LABEL}.plist"
 if [ -f "$CLIENT_PLIST_PATH" ]; then
     CONSOLE_USER=$(stat -f '%Su' /dev/console 2>/dev/null || true)

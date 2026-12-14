@@ -117,8 +117,17 @@ pub fn uninstall() -> Result<()> {
 }
 
 pub fn start() -> Result<()> {
+    let plist = plist_path()?;
     let user = uid()?;
-    let target = format!("gui/{}/{}", user, LABEL);
+    let domain = format!("gui/{}", user);
+    let target = format!("{}/{}", domain, LABEL);
+    // `stop` boots the job out of the GUI session (`KeepAlive` would otherwise
+    // restart it before an update could replace the binary), so put it back
+    // first. bootstrap fails harmlessly when the job is already loaded.
+    let _ = Command::new("launchctl")
+        .args(["bootstrap", &domain, &plist.display().to_string()])
+        .output();
+    let _ = Command::new("launchctl").args(["enable", &target]).output();
     let output = Command::new("launchctl")
         .args(["kickstart", "-k", &target])
         .output()
@@ -133,8 +142,17 @@ pub fn start() -> Result<()> {
 }
 
 pub fn stop() -> Result<()> {
+    let plist = plist_path()?;
     let user = uid()?;
-    let target = format!("gui/{}/{}", user, LABEL);
+    let domain = format!("gui/{}", user);
+    // A plain SIGTERM is not enough: the plist has KeepAlive=true, so launchd
+    // restarts the agent immediately and an update can never safely replace
+    // the running binary (the same reason the Windows updater stops its task).
+    // bootout unloads the job; `start` bootstraps it again.
+    let _ = Command::new("launchctl")
+        .args(["bootout", &domain, &plist.display().to_string()])
+        .output();
+    let target = format!("{}/{}", domain, LABEL);
     let _ = Command::new("launchctl")
         .args(["kill", "SIGTERM", &target])
         .output();
