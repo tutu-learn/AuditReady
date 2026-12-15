@@ -191,8 +191,11 @@ auditready service uninstall|start|stop
 ```
 
 `enrollment.json` contains only the Sebrus URL, a 15-minute ticket, the app
-name and a machine id. It is deleted after a successful exchange. Raw tokens
-are written `0600` into `appsettings.json` and are never logged.
+name, a machine id and the device signature. It is deleted after a successful
+exchange. Raw tokens are written `0600` into `appsettings.json` and are never
+logged. Multiple devices under the same Sebrus user enroll as separate Client
+Machines (keyed by device signature), and each device receives its own
+per-device environment values merged over the user's assignment values.
 
 Updating a Thruster-installed client works the same way as on Windows: the
 updater reads the binary and config paths from the user's

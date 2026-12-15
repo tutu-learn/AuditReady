@@ -18,6 +18,8 @@ struct EnrollmentFile {
     app: String,
     #[serde(default)]
     machine_id: String,
+    #[serde(default)]
+    signature: String,
     #[serde(default = "default_mode")]
     mode: String,
 }
@@ -105,6 +107,7 @@ fn exchange(enrollment: &EnrollmentFile) -> Result<Value> {
     let payload = json!({
         "ticket": enrollment.ticket,
         "machine_id": enrollment.machine_id,
+        "signature": enrollment.signature,
         "hostname": hostname(),
         "os": os_name(),
         "os_version": os_version(),
