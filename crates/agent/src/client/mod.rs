@@ -6,6 +6,7 @@ pub(crate) mod alerts;
 mod clipboard;
 mod file_scan;
 pub mod frontend;
+pub(crate) mod llm_server;
 mod mouse;
 mod outbox;
 pub(crate) mod report;

@@ -292,6 +292,71 @@ the `--mode <agent|client>` CLI flag (flag beats env var beats config file).
 `AUDITREADY_CLIENT_CLIPBOARD_THRESHOLD_BYTES` override the matching client
 settings.
 
+### Local LLM proxy
+
+Client mode also serves a loopback-only, OpenAI-compatible LLM proxy for
+local tools (coding assistants, scripts):
+
+```
+http://127.0.0.1:8945/v1
+```
+
+- `POST /v1/chat/completions` — OpenAI chat-completions shape.
+- `GET /v1/models` — mirrors the AI Setup configuration: the router tier
+  aliases `normal`, `smart`, `complex` (each showing the model the tier is
+  mapped to) plus every model marked **Allowed** in AI Setup. The list is
+  pulled from the server at startup and refreshed every 5 minutes, so changes
+  made in AI Setup show up without restarting client mode. If the server has
+  not been reached yet, the bare tier names are listed as a fallback; the
+  server allowlist is always the final authority for chat requests.
+- `GET /health` — liveness probe.
+
+Every request is forwarded to the AuditReady server
+(`POST /audit_ready/ai-request`) with the machine token, so each call is
+attributed to the machine's assigned user, captured in the **AI Request**
+register before anything is sent to the provider, checked against the model
+allowlist and scanned by the POPIA guard. The provider API key never leaves
+the server.
+
+Access is restricted two ways: the listener binds to `127.0.0.1` only, and
+requests must carry a per-user proxy token as `Authorization: Bearer <token>`.
+The token is generated on first use and stored in a `0600` file next to the
+client state (`~/Library/Application Support/AuditReady/llm-token` on macOS,
+`%LOCALAPPDATA%\AuditReady\llm-token` on Windows), so only processes running
+as the same user can read it.
+
+`"stream": true` is accepted: the proxy fetches the full completion from the
+gateway and emits it as a single-chunk OpenAI SSE stream, so streaming
+clients work unchanged.
+
+Configuration (`appsettings.json`, all optional):
+
+```json
+{
+  "client": {
+    "llm_server": {
+      "enabled": true,
+      "port": 8945,
+      "bind": "127.0.0.1"
+    }
+  }
+}
+```
+
+`AUDITREADY_LLM_ENABLED=0` disables the proxy; `AUDITREADY_LLM_PORT` changes
+the port.
+
+Example:
+
+```sh
+TOKEN=$(cat ~/Library/Application\ Support/AuditReady/llm-token)
+curl -s http://127.0.0.1:8945/v1/chat/completions \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "X-Purpose: code review" \
+  -d '{"model":"smart","messages":[{"role":"user","content":"hello"}]}'
+```
+
 Install client mode alongside the regular agent:
 
 - Windows: `.\install-windows.ps1 -Domain api.example.com -Token abc123 -ClientMode`

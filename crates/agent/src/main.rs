@@ -376,6 +376,21 @@ async fn async_setup(
             }
         });
 
+        // Loopback-only LLM proxy: local tools speak the OpenAI chat API to
+        // 127.0.0.1 and every call is forwarded to the AuditReady AI gateway
+        // with the machine token, so it lands in the AI Request register.
+        let llm_settings = settings.client.llm_server.clone();
+        if llm_settings.enabled {
+            let llm_domain = domain.clone();
+            let llm_token = token.clone();
+            tokio::spawn(async move {
+                if let Err(e) = client::llm_server::run(llm_domain, llm_token, llm_settings).await
+                {
+                    tracing::error!("LLM proxy failed: {}", e);
+                }
+            });
+        }
+
         // Action push channel: receives interactive actions from the server
         // over a WebSocket and reports results back over the same connection.
         let action_stats = client_bundle

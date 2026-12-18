@@ -91,6 +91,9 @@ pub struct ClientSettings {
     /// Seconds between action polls. Default 30; minimum enforced at runtime.
     #[serde(default = "default_action_poll_interval")]
     pub action_poll_interval_seconds: u64,
+    /// Loopback LLM proxy served by client mode (see `client/llm_server.rs`).
+    #[serde(default)]
+    pub llm_server: LlmServerSettings,
 }
 
 impl Default for ClientSettings {
@@ -101,8 +104,48 @@ impl Default for ClientSettings {
             scan_root: None,
             excluded_dirs: default_excluded_dirs(),
             action_poll_interval_seconds: default_action_poll_interval(),
+            llm_server: LlmServerSettings::default(),
         }
     }
+}
+
+/// Settings for the loopback-only LLM proxy client mode runs for local tools.
+///
+/// The proxy exposes an OpenAI-compatible API on `127.0.0.1` and forwards
+/// every request to the AuditReady AI gateway (`/audit_ready/ai-request`),
+/// so local LLM usage stays captured in the AI Request register. Access is
+/// restricted to local processes holding the per-user token file.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LlmServerSettings {
+    /// Serve the proxy in client mode. Default true; set `false` (or
+    /// `AUDITREADY_LLM_ENABLED=0`) to run client mode without it.
+    #[serde(default = "default_llm_enabled")]
+    pub enabled: bool,
+    /// TCP port on 127.0.0.1. Default 8945.
+    #[serde(default = "default_llm_port")]
+    pub port: u16,
+    /// Bind address. Default `127.0.0.1` — the LLM is only reachable through
+    /// this local client connection, never from the network.
+    #[serde(default)]
+    pub bind: Option<String>,
+}
+
+impl Default for LlmServerSettings {
+    fn default() -> Self {
+        Self {
+            enabled: default_llm_enabled(),
+            port: default_llm_port(),
+            bind: None,
+        }
+    }
+}
+
+fn default_llm_enabled() -> bool {
+    true
+}
+
+fn default_llm_port() -> u16 {
+    8945
 }
 
 fn default_client_report_interval() -> u64 {
@@ -169,6 +212,8 @@ impl AppSettings {
     /// - `AUDITREADY_MODE`
     /// - `AUDITREADY_CLIENT_REPORT_INTERVAL_SECONDS`
     /// - `AUDITREADY_CLIENT_CLIPBOARD_THRESHOLD_BYTES`
+    /// - `AUDITREADY_LLM_ENABLED`
+    /// - `AUDITREADY_LLM_PORT`
     pub fn apply_env_overrides(&mut self) {
         if let Ok(v) = std::env::var("AUDIT_READY_URL") {
             if !v.trim().is_empty() {
@@ -219,6 +264,16 @@ impl AppSettings {
         if let Ok(v) = std::env::var("AUDITREADY_CLIENT_ACTION_POLL_INTERVAL_SECONDS") {
             if let Ok(n) = v.parse() {
                 self.client.action_poll_interval_seconds = n;
+            }
+        }
+        if let Ok(v) = std::env::var("AUDITREADY_LLM_ENABLED") {
+            if let Ok(n) = v.parse() {
+                self.client.llm_server.enabled = n;
+            }
+        }
+        if let Ok(v) = std::env::var("AUDITREADY_LLM_PORT") {
+            if let Ok(n) = v.parse() {
+                self.client.llm_server.port = n;
             }
         }
     }
