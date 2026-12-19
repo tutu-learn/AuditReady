@@ -91,16 +91,23 @@ pub fn install(exe: &Path, config_path: &Path) -> Result<()> {
 
     let user = uid()?;
     let domain = format!("gui/{}", user);
-    // A previous install may still be loaded; bootout is best-effort.
+    let target = format!("{}/{}", domain, LABEL);
+    // A previous install may still be loaded — possibly from a different
+    // plist path (for example the old system-wide /Library/LaunchAgents copy
+    // that used the same label). Boot out by service target and by plist;
+    // otherwise bootstrap fails with EIO while a stale job owns the label.
+    let _ = Command::new("launchctl")
+        .args(["bootout", &target])
+        .output();
     let _ = Command::new("launchctl")
         .args(["bootout", &domain, &plist.display().to_string()])
         .output();
     launchctl(&["bootstrap", &domain, &plist.display().to_string()])?;
     let _ = Command::new("launchctl")
-        .args(["enable", &format!("{}/{}", domain, LABEL)])
+        .args(["enable", &target])
         .output();
     let _ = Command::new("launchctl")
-        .args(["kickstart", "-k", &format!("{}/{}", domain, LABEL)])
+        .args(["kickstart", "-k", &target])
         .output();
     Ok(())
 }
