@@ -28,6 +28,11 @@ pub fn refresh() {
     DARK.store(dark, Ordering::Relaxed);
 }
 
+/// Whether the dashboard is currently rendering with the dark palette.
+pub fn is_dark() -> bool {
+    DARK.load(Ordering::Relaxed)
+}
+
 #[cfg(target_os = "macos")]
 fn system_prefers_dark() -> bool {
     std::process::Command::new("defaults")

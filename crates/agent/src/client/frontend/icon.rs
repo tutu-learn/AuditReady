@@ -1,40 +1,41 @@
-//! Tray icon image: a blocky "S" (SEBRUS::OPS) in the theme cyan.
+//! Audit Ready brand assets: the red shield mark with the white GPL360 clover,
+//! plus the full mark + wordmark lockup shown in the dashboard header.
 //!
-//! Rasterized from a 5x7 pixel-font bitmap so the build doesn't need a
-//! bundled asset file.
+//! PNGs in `crates/agent/assets/` are rendered from the GPL360 "Audit Ready"
+//! logo sheet (`auditready-mark.svg` is the source mark).
+
+use image::ImageFormat;
+
+const TRAY_PNG: &[u8] = include_bytes!("../../../assets/auditready-tray-32.png");
+const MARK_PNG: &[u8] = include_bytes!("../../../assets/auditready-mark.png");
+const LOGO_LIGHT_PNG: &[u8] = include_bytes!("../../../assets/auditready-logo-light.png");
+const LOGO_DARK_PNG: &[u8] = include_bytes!("../../../assets/auditready-logo-dark.png");
+
+fn decode_png(bytes: &[u8]) -> image::RgbaImage {
+    image::load_from_memory_with_format(bytes, ImageFormat::Png)
+        .expect("embedded brand PNG is valid")
+        .to_rgba8()
+}
 
 pub fn tray_icon_image() -> tray_icon::Icon {
-    const SIZE: u32 = 32;
-    const SCALE: u32 = 4;
-    const GLYPH: [&str; 7] = [
-        ".###.",
-        "#...#",
-        "#....",
-        ".###.",
-        "....#",
-        "#...#",
-        ".###.",
-    ];
-    let offset_x = (SIZE - 5 * SCALE) / 2;
-    let offset_y = (SIZE - 7 * SCALE) / 2;
-    let mut rgba = vec![0u8; (SIZE * SIZE * 4) as usize];
-    for (gy, row) in GLYPH.iter().enumerate() {
-        for (gx, ch) in row.chars().enumerate() {
-            if ch != '#' {
-                continue;
-            }
-            for dy in 0..SCALE {
-                for dx in 0..SCALE {
-                    let x = offset_x + gx as u32 * SCALE + dx;
-                    let y = offset_y + gy as u32 * SCALE + dy;
-                    let idx = ((y * SIZE + x) * 4) as usize;
-                    rgba[idx] = 0x3f;
-                    rgba[idx + 1] = 0xe0;
-                    rgba[idx + 2] = 0xff;
-                    rgba[idx + 3] = 0xff;
-                }
-            }
-        }
-    }
-    tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).expect("valid tray icon buffer")
+    let img = decode_png(TRAY_PNG);
+    let (w, h) = img.dimensions();
+    tray_icon::Icon::from_rgba(img.into_raw(), w, h).expect("valid tray icon buffer")
+}
+
+/// Brand mark used as the dashboard window icon (taskbar / titlebar).
+pub fn window_icon() -> Option<iced::window::Icon> {
+    let img = decode_png(MARK_PNG);
+    let (w, h) = img.dimensions();
+    iced::window::icon::from_rgba(img.into_raw(), w, h).ok()
+}
+
+/// Full Audit Ready lockup (mark + wordmark) for the dashboard header.
+pub fn logo_light() -> iced::widget::image::Handle {
+    iced::widget::image::Handle::from_bytes(LOGO_LIGHT_PNG)
+}
+
+/// White-wordmark lockup for the dark dashboard theme.
+pub fn logo_dark() -> iced::widget::image::Handle {
+    iced::widget::image::Handle::from_bytes(LOGO_DARK_PNG)
 }

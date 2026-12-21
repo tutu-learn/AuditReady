@@ -1,15 +1,15 @@
 //! iced-based stats dashboard window.
 
-use iced::widget::{button, column, container, row, scrollable, text, text_editor};
+use iced::widget::{button, column, container, image, row, scrollable, text, text_editor};
 use iced::window;
-use iced::{Element, Length, Subscription, Task};
+use iced::{Alignment, Element, Length, Subscription, Task};
 use std::time::Duration;
 
 use crate::client::actions::{
     approval_id_of, ApprovalItem, HistoryAction, PendingAction, SharedActions,
 };
 use crate::client::frontend::document::{self, Document, Loaded};
-use crate::client::frontend::{theme, tray};
+use crate::client::frontend::{icon, theme, tray};
 use crate::client::stats::{self, ClientStats, SharedStats};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +74,8 @@ pub struct State {
     domain: String,
     token: String,
     tray: tray::Handles,
+    logo_light: image::Handle,
+    logo_dark: image::Handle,
     dashboard: Option<window::Id>,
     snapshot: ClientStats,
     pending_actions: Vec<PendingAction>,
@@ -135,6 +137,8 @@ fn boot(
         domain,
         token,
         tray: tray_handles,
+        logo_light: icon::logo_light(),
+        logo_dark: icon::logo_dark(),
         dashboard: None,
         snapshot: ClientStats::default(),
         pending_actions: Vec::new(),
@@ -402,6 +406,7 @@ fn update(state: &mut State, message: Message) -> Task<Message> {
             let (id, open) = window::open(window::Settings {
                 size: iced::Size::new(480.0, 640.0),
                 resizable: true,
+                icon: icon::window_icon(),
                 ..window::Settings::default()
             });
             state.dashboard = Some(id);
@@ -512,11 +517,20 @@ fn view(state: &State, _id: window::Id) -> Element<'_, Message> {
         .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "—".to_string());
 
+    let logo = if theme::is_dark() {
+        &state.logo_dark
+    } else {
+        &state.logo_light
+    };
     let mut content = column![
         row![
-            text("AuditReady").size(20).color(theme::CYAN()),
-            text("  Client").size(20).color(theme::DIM()),
-        ],
+            image(logo.clone())
+                .width(Length::Fixed(147.0))
+                .height(Length::Fixed(30.0)),
+            text("Client").size(16).color(theme::DIM()),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
         status_chip(s.connected),
         meta_row("Last report", last_report),
         meta_row("Next report", next_report),
