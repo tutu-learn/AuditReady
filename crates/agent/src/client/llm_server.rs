@@ -357,44 +357,78 @@ async fn chat_completions(
     let endpoint = build_gateway_endpoint(&app.domain);
     let agent_version = env!("CARGO_PKG_VERSION").to_string();
     let machine_token = app.token.clone();
-    let body_text = wrapper.to_string();
-    let outcome =
-        tokio::task::spawn_blocking(move || post_gateway(&endpoint, &machine_token, &agent_version, &body_text))
-            .await;
 
-    let (gateway_status, gateway_text) = match outcome {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(transport)) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": { "message": transport, "type": "gateway_unreachable" } })),
-            )
-                .into_response()
-        }
-        Err(join) => {
-            tracing::error!("LLM proxy forward task panicked: {}", join);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": { "message": "proxy task failed", "type": "internal_error" } })),
-            )
-                .into_response()
-        }
-    };
+    // When the POPIA guard blocks a request in Block mode, the gateway
+    // returns a pre-redacted copy of the provider request. Retry once with
+    // that copy so the local tool/agent can still do its job without the raw
+    // personal information ever leaving the server.
+    let mut attempt_wrapper = wrapper;
+    let mut attempt = 0;
+    let (gateway_status, gateway): (u16, Value) = loop {
+        attempt += 1;
+        let body_text = attempt_wrapper.to_string();
+        let endpoint = endpoint.clone();
+        let machine_token = machine_token.clone();
+        let agent_version = agent_version.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            post_gateway(&endpoint, &machine_token, &agent_version, &body_text)
+        })
+        .await;
 
-    let gateway: Value = match serde_json::from_str(&gateway_text) {
-        Ok(value) => value,
-        Err(_) => {
-            tracing::warn!(
-                "LLM proxy: gateway returned non-JSON (HTTP {}): {}",
-                gateway_status,
-                truncate(&gateway_text, 200)
-            );
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({ "error": { "message": "Audit Ready gateway returned an unreadable response", "type": "gateway_error" } })),
-            )
-                .into_response()
+        let (status, text) = match outcome {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(transport)) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": { "message": transport, "type": "gateway_unreachable" } })),
+                )
+                    .into_response()
+            }
+            Err(join) => {
+                tracing::error!("LLM proxy forward task panicked: {}", join);
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": { "message": "proxy task failed", "type": "internal_error" } })),
+                )
+                    .into_response()
+            }
+        };
+
+        let parsed: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(_) => {
+                tracing::warn!(
+                    "LLM proxy: gateway returned non-JSON (HTTP {}): {}",
+                    status,
+                    truncate(&text, 200)
+                );
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": { "message": "Audit Ready gateway returned an unreadable response", "type": "gateway_error" } })),
+                )
+                    .into_response();
+            }
+        };
+
+        let popia_blocked = status == 422
+            && parsed
+                .get("message")
+                .and_then(Value::as_str)
+                .map(|m| m.contains("POPIA guard blocked"))
+                .unwrap_or(false);
+        if attempt == 1 && popia_blocked {
+            if let Some(redacted) = parsed.get("redacted_request").cloned() {
+                if let Some(obj) = attempt_wrapper.as_object_mut() {
+                    obj.insert("request".to_string(), redacted);
+                }
+                tracing::info!(
+                    "LLM proxy: POPIA guard blocked request; retrying with redacted request"
+                );
+                continue;
+            }
         }
+
+        break (status, parsed);
     };
 
     let ai_request_id = gateway
@@ -811,6 +845,9 @@ fn load_or_create_token(path: &std::path::Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static POPIA_RETRY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
     #[test]
     fn gateway_endpoint_follows_local_scheme_rules() {
@@ -973,6 +1010,53 @@ mod tests {
                 )
                     .into_response();
             }
+            if model == "popia-retry" {
+                let call = POPIA_RETRY_CALLS.fetch_add(1, Ordering::SeqCst);
+                let content = body["request"]["messages"][0]["content"]
+                    .as_str()
+                    .unwrap_or("");
+                if call == 0 && content.contains("john.doe@example.com") {
+                    let mut redacted = body["request"].clone();
+                    redacted["messages"][0]["content"] =
+                        json!("Contact [REDACTED: Email address]");
+                    return (
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        Json(json!({
+                            "ok": false,
+                            "message": "POPIA guard blocked request: detected Email address (1)",
+                            "ai_request_id": "aireq-popia-block",
+                            "popia": { "detected": ["Email address"] },
+                            "redacted_request": redacted,
+                        })),
+                    )
+                        .into_response();
+                }
+                if content != "Contact [REDACTED: Email address]" {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "message": "retry was not redacted" })),
+                    )
+                        .into_response();
+                }
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "ai_request_id": "aireq-redacted-ok",
+                        "http_status": 200,
+                        "response": {
+                            "id": "resp-redacted",
+                            "model": model,
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": "redacted-pong" },
+                                "finish_reason": "stop"
+                            }]
+                        },
+                    })),
+                )
+                    .into_response();
+            }
             (
                 StatusCode::OK,
                 Json(json!({
@@ -1132,6 +1216,35 @@ mod tests {
         // there is no AI Request id to surface (unlike provider failures and
         // POPIA blocks, which do carry one).
         assert!(body["error"]["ai_request_id"].is_null());
+
+        // POPIA block: the proxy retries once with the server's pre-redacted
+        // request copy, so the local agent still gets its completion.
+        let retry_body = json!({
+            "model": "popia-retry",
+            "messages": [{ "role": "user", "content": "Contact john.doe@example.com" }]
+        });
+        let retry_response = ureq::post(&format!("{}/v1/chat/completions", proxy))
+            .timeout(Duration::from_secs(10))
+            .set("Authorization", &format!("Bearer {}", proxy_token))
+            .set("Content-Type", "application/json")
+            .send_string(&retry_body.to_string());
+        let retry_response = match retry_response {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(e) => panic!("POPIA retry request failed: {}", e),
+        };
+        assert_eq!(
+            retry_response.status(),
+            200,
+            "the proxy must transparently retry a POPIA-blocked request with the redacted copy"
+        );
+        let retry_completion: Value =
+            serde_json::from_str(&retry_response.into_string().unwrap()).unwrap();
+        assert_eq!(
+            retry_completion["choices"][0]["message"]["content"],
+            "redacted-pong"
+        );
+        assert_eq!(POPIA_RETRY_CALLS.load(Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }
