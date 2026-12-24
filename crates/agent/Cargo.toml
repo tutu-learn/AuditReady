@@ -11,6 +11,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 auditready-protocol = { path = "../protocol" }
+async-trait = "0.1"
+bytes = "1"
+ironrdp-server = { version = "0.15.0", default-features = false }
 chrono = { version = "0.4", features = ["serde"] }
 dashmap = "6"
 portable-pty = "0.8"
@@ -44,6 +47,8 @@ tray-icon = "0.24.2"
 muda = "0.19.3"
 rfd = "0.17.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
+enigo = "0.6.1"
+xcap = "0.11.0"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
@@ -73,6 +78,12 @@ objc2-app-kit = { version = "0.2", features = [
     "NSEvent",
 ]}
 objc2-foundation = { version = "0.2", features = ["NSString", "NSRunLoop"] }
+
+# Remote desktop capture/input on Linux uses pure-Rust X11 (x11rb) rather
+# than xcap/enigo, whose Linux backends pull in PipeWire/xkbcommon system
+# libraries that break the static-musl release build.
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14.0", default-features = false, features = ["xtest"] }
 
 # Static musl builds need OpenSSL compiled from source (no system libssl).
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]

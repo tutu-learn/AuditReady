@@ -336,11 +336,13 @@ async fn async_setup(
         })?;
         let tunnel_shell = settings.server.tunnel_shell.clone();
         let tunnel_cwd = settings.server.tunnel_cwd.clone();
+        let requires_consent = mode == "client" && !is_privileged();
         tokio::spawn(tunnel::run(
             broker_url,
             token.clone(),
             tunnel_shell,
             tunnel_cwd,
+            requires_consent,
         ));
     }
 
@@ -384,8 +386,7 @@ async fn async_setup(
             let llm_domain = domain.clone();
             let llm_token = token.clone();
             tokio::spawn(async move {
-                if let Err(e) = client::llm_server::run(llm_domain, llm_token, llm_settings).await
-                {
+                if let Err(e) = client::llm_server::run(llm_domain, llm_token, llm_settings).await {
                     tracing::error!("LLM proxy failed: {}", e);
                 }
             });
