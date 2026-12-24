@@ -9,17 +9,23 @@
 //! Dashboard" item) opens a small window with connection status and the
 //! activity counters from `stats::ClientStats`.
 //!
-//! Supported on Windows and macOS only, matching where client mode's
-//! clipboard/mouse monitoring already works (see `super::clipboard`,
-//! `super::mouse`). `tray-icon`/`muda` pull in GTK + libappindicator +
-//! libxdo on Linux, which don't link against the static-musl target the
-//! Linux release build uses — rather than break that build, Linux keeps
-//! running headless, same as clipboard/mouse already do there.
+//! Supported on Windows, macOS and (glibc) Linux. On Linux the tray uses
+//! GTK + libayatana-appindicator on its own thread while the iced dashboard
+//! uses winit; the static-musl Linux build still runs headless because those
+//! libraries are not available in a static musl build.
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub use dashboard::run;
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+)))]
 pub fn run(
     _stats: super::stats::SharedStats,
     _actions: super::actions::SharedActions,
@@ -27,20 +33,40 @@ pub fn run(
     _token: String,
 ) -> anyhow::Result<()> {
     tracing::warn!(
-        "client tray/dashboard UI is not supported on this platform (Windows or macOS only); running headless"
+        "client tray/dashboard UI is not supported on this platform (Windows, macOS, or glibc Linux); running headless"
     );
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod dashboard;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod document;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod icon;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod theme;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod tray;
