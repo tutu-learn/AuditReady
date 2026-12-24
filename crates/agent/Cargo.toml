@@ -74,6 +74,16 @@ objc2-app-kit = { version = "0.2", features = [
 ]}
 objc2-foundation = { version = "0.2", features = ["NSString", "NSRunLoop"] }
 
+# Linux desktop tray + dashboard UI (glibc build).
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.14.0", default-features = false, features = ["xtest"] }
+gtk = "0.18"
+iced = { version = "0.14.0", default-features = false, features = ["tokio", "advanced", "markdown", "image", "tiny-skia", "x11", "wayland", "crisp", "web-colors", "thread-pool", "linux-theme-detection"] }
+hayro = { version = "0.9", features = ["embed-fonts"] }
+tray-icon = "0.24.2"
+muda = "0.19.3"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 # Static musl builds need OpenSSL compiled from source (no system libssl).
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 native-tls = { version = "0.2", features = ["vendored"] }
