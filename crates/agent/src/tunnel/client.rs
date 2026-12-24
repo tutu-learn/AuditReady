@@ -3,6 +3,7 @@ use auditready_protocol::{ChannelId, TunnelMessage};
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use portable_pty::PtySize;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -13,6 +14,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+use super::desktop::{self, DesktopHandle};
 use super::pty::ChannelPty;
 
 /// Maximum size of an inbound WebSocket text frame or decoded ChannelData payload.
@@ -38,10 +40,34 @@ pub struct TunnelClient {
     token: String,
     shell: Option<String>,
     cwd: Option<String>,
+    requires_consent: bool,
 }
 
-struct ChannelHandle {
-    pty: ChannelPty,
+pub(super) enum ChannelHandle {
+    Shell(ChannelPty),
+    Desktop(DesktopHandle),
+}
+
+impl ChannelHandle {
+    pub(super) fn send(&self, data: Vec<u8>) {
+        match self {
+            ChannelHandle::Shell(pty) => pty.send(data),
+            ChannelHandle::Desktop(desktop) => desktop.send(data),
+        }
+    }
+
+    pub(super) fn resize(&self, size: PtySize) {
+        if let ChannelHandle::Shell(pty) = self {
+            pty.resize(size);
+        }
+    }
+
+    pub(super) fn close(&self) {
+        match self {
+            ChannelHandle::Shell(pty) => pty.close(),
+            ChannelHandle::Desktop(desktop) => desktop.close(),
+        }
+    }
 }
 
 impl TunnelClient {
@@ -50,12 +76,14 @@ impl TunnelClient {
         token: String,
         shell: Option<String>,
         cwd: Option<String>,
+        requires_consent: bool,
     ) -> Self {
         Self {
             broker_url,
             token,
             shell,
             cwd,
+            requires_consent,
         }
     }
 
@@ -104,7 +132,7 @@ impl TunnelClient {
         tracing::info!("broker accepted authentication");
 
         let (broker_tx, mut broker_rx) = mpsc::channel::<TunnelMessage>(OUTBOUND_CAPACITY);
-        let channels: DashMap<ChannelId, ChannelHandle> = DashMap::new();
+        let channels: Arc<DashMap<ChannelId, ChannelHandle>> = Arc::new(DashMap::new());
 
         let (mut ws_tx, mut ws_rx) = ws.split();
 
@@ -211,7 +239,7 @@ impl TunnelClient {
 
         // Clean up all channels on disconnect.
         for entry in channels.iter() {
-            entry.value().pty.close();
+            entry.value().close();
         }
         channels.clear();
 
@@ -225,7 +253,7 @@ impl TunnelClient {
         &self,
         msg: TunnelMessage,
         broker_tx: &mpsc::Sender<TunnelMessage>,
-        channels: &DashMap<ChannelId, ChannelHandle>,
+        channels: &Arc<DashMap<ChannelId, ChannelHandle>>,
     ) -> Result<()> {
         match msg {
             TunnelMessage::BrokerHello { .. } => {
@@ -273,7 +301,7 @@ impl TunnelClient {
                 };
                 match super::pty::spawn(channel_id, shell, cwd, size, broker_tx.clone()) {
                     Ok(pty) => {
-                        channels.insert(channel_id, ChannelHandle { pty });
+                        channels.insert(channel_id, ChannelHandle::Shell(pty));
                     }
                     Err(e) => {
                         tracing::error!(channel_id = %channel_id.0, "failed to open channel: {}", e);
@@ -294,7 +322,7 @@ impl TunnelClient {
                     return Ok(());
                 }
                 if let Some(handle) = channels.get(&channel_id) {
-                    handle.pty.send(data);
+                    handle.send(data);
                 }
             }
             TunnelMessage::ChannelResize {
@@ -303,7 +331,7 @@ impl TunnelClient {
                 cols,
             } => {
                 if let Some(handle) = channels.get(&channel_id) {
-                    handle.pty.resize(PtySize {
+                    handle.resize(PtySize {
                         rows,
                         cols,
                         pixel_width: 0,
@@ -314,8 +342,60 @@ impl TunnelClient {
             TunnelMessage::ChannelClose { channel_id } => {
                 tracing::info!(channel_id = %channel_id.0, "closing channel");
                 if let Some((_, handle)) = channels.remove(&channel_id) {
-                    handle.pty.close();
+                    handle.close();
                 }
+            }
+            TunnelMessage::DesktopOpen {
+                channel_id,
+                requested_by,
+            } => {
+                if !is_valid_channel_id(&channel_id) {
+                    tracing::warn!("rejecting DesktopOpen with invalid channel id");
+                    let _ = broker_tx
+                        .send(TunnelMessage::Error {
+                            message: "invalid channel id".to_string(),
+                        })
+                        .await;
+                    return Ok(());
+                }
+                if channels.contains_key(&channel_id) {
+                    tracing::warn!(channel_id = %channel_id.0, "rejecting DesktopOpen for existing channel");
+                    let _ = broker_tx
+                        .send(TunnelMessage::Error {
+                            message: "channel id already exists".to_string(),
+                        })
+                        .await;
+                    return Ok(());
+                }
+                if channels.len() >= MAX_CHANNELS {
+                    tracing::warn!("rejecting DesktopOpen: channel limit reached");
+                    let _ = broker_tx
+                        .send(TunnelMessage::Error {
+                            message: "channel limit reached".to_string(),
+                        })
+                        .await;
+                    return Ok(());
+                }
+                tracing::info!(channel_id = %channel_id.0, "opening desktop channel");
+                if let Err(e) = desktop::spawn(
+                    channel_id,
+                    requested_by,
+                    broker_tx.clone(),
+                    channels.clone(),
+                    self.requires_consent,
+                ) {
+                    tracing::error!(channel_id = %channel_id.0, "failed to open desktop channel: {}", e);
+                    let _ = broker_tx
+                        .send(TunnelMessage::Error {
+                            message: format!("failed to open desktop channel: {}", e),
+                        })
+                        .await;
+                }
+            }
+            TunnelMessage::DesktopConsent { .. } => {
+                // Broker -> agent consent messages are not used; consent is
+                // reported by the agent. Drop defensively.
+                tracing::warn!("dropping DesktopConsent from broker");
             }
             TunnelMessage::Error { message } => {
                 tracing::error!("broker error: {}", message);
@@ -336,6 +416,7 @@ fn is_allowed_from_broker(msg: &TunnelMessage) -> bool {
             | TunnelMessage::ChannelData { .. }
             | TunnelMessage::ChannelResize { .. }
             | TunnelMessage::ChannelClose { .. }
+            | TunnelMessage::DesktopOpen { .. }
             | TunnelMessage::Error { .. }
     )
 }
@@ -383,8 +464,9 @@ pub async fn run(
     token: String,
     shell: Option<String>,
     cwd: Option<String>,
+    requires_consent: bool,
 ) {
-    let client = TunnelClient::new(broker_url, token, shell, cwd);
+    let client = TunnelClient::new(broker_url, token, shell, cwd, requires_consent);
     client.run().await;
 }
 
@@ -435,9 +517,10 @@ mod tests {
             "token".to_string(),
             None,
             None,
+            false,
         );
         let (broker_tx, mut broker_rx) = mpsc::channel(8);
-        let channels: DashMap<ChannelId, ChannelHandle> = DashMap::new();
+        let channels: Arc<DashMap<ChannelId, ChannelHandle>> = Arc::new(DashMap::new());
 
         let msg = TunnelMessage::ChannelOpen {
             channel_id: ChannelId(Uuid::nil()),
@@ -463,15 +546,19 @@ mod tests {
             "token".to_string(),
             None,
             None,
+            false,
         );
         let (broker_tx, _broker_rx) = mpsc::channel(8);
-        let channels: DashMap<ChannelId, ChannelHandle> = DashMap::new();
+        let channels: Arc<DashMap<ChannelId, ChannelHandle>> = Arc::new(DashMap::new());
 
         let msg = TunnelMessage::ChannelData {
             channel_id: ChannelId::new(),
             data: vec![0u8; MAX_MESSAGE_SIZE + 1],
         };
         // Should return Ok without panicking even though the channel does not exist.
-        client.handle_message(msg, &broker_tx, &channels).await.unwrap();
+        client
+            .handle_message(msg, &broker_tx, &channels)
+            .await
+            .unwrap();
     }
 }

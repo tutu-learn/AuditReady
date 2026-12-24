@@ -14,10 +14,59 @@
 //! uses winit; the static-musl Linux build still runs headless because those
 //! libraries are not available in a static musl build.
 
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 pub use dashboard::run;
 
+#[cfg(not(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+)))]
+pub fn run(
+    _stats: super::stats::SharedStats,
+    _actions: super::actions::SharedActions,
+    _domain: String,
+    _token: String,
+) -> anyhow::Result<()> {
+    tracing::warn!(
+        "client tray/dashboard UI is not supported on this platform (Windows, macOS, or glibc Linux); running headless"
+    );
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod dashboard;
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod document;
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod icon;
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod theme;
+#[cfg(any(
+    target_os = "macos",
+    windows,
+    all(target_os = "linux", target_env = "gnu")
+))]
 mod tray;

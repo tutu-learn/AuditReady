@@ -60,9 +60,7 @@ pub enum TunnelMessage {
         command: Option<String>,
     },
     /// Close a channel from either side.
-    ChannelClose {
-        channel_id: ChannelId,
-    },
+    ChannelClose { channel_id: ChannelId },
     /// PTY data in either direction. Bytes are base64-encoded for JSON transport.
     ChannelData {
         channel_id: ChannelId,
@@ -75,10 +73,25 @@ pub enum TunnelMessage {
         rows: u16,
         cols: u16,
     },
-    /// Generic error message.
-    Error {
-        message: String,
+    /// Broker asks the agent to start a remote desktop (RDP) session on a channel.
+    DesktopOpen {
+        channel_id: ChannelId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<String>,
     },
+    /// Agent reports the consent state for a desktop channel. In client mode the
+    /// local user is prompted (pending -> accepted/denied); in agent/service
+    /// mode consent is skipped and accepted is reported immediately.
+    DesktopConsent {
+        channel_id: ChannelId,
+        accepted: bool,
+        #[serde(default)]
+        pending: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// Generic error message.
+    Error { message: String },
 }
 
 mod serde_bytes_base64 {
@@ -112,7 +125,10 @@ mod tests {
         let json = serde_json::to_string(&msg).unwrap();
         let decoded: TunnelMessage = serde_json::from_str(&json).unwrap();
         match (msg, decoded) {
-            (TunnelMessage::ChannelData { data: a, .. }, TunnelMessage::ChannelData { data: b, .. }) => {
+            (
+                TunnelMessage::ChannelData { data: a, .. },
+                TunnelMessage::ChannelData { data: b, .. },
+            ) => {
                 assert_eq!(a, b);
             }
             _ => panic!("message variant mismatch"),
