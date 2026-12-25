@@ -431,6 +431,21 @@ Install client mode alongside the regular agent:
   `sudo MODE=client ./install-macos.sh`. Without Accessibility, remote input
   and paste capture are disabled while copy events are still reported.
 
+Remote desktop platform support:
+
+- **macOS**: supported through the per-user `com.auditready.client` LaunchAgent
+  (installed by the standard `sudo ./install-macos.sh`). The capture/RDP/input
+  path is covered by the end-to-end agent test
+  (`desktop_spawn_end_to_end_over_broker_framing`). Grant **Screen Recording**
+  and **Accessibility** to `/usr/local/bin/auditready`; without Accessibility
+  the session streams the screen but cannot inject keyboard/mouse input.
+- **Windows**: supported through the per-user `AuditReady-Client` task running
+  in the logged-in, unlocked desktop session. The limited-user client agent can
+  control normal applications; Windows UIPI blocks input to elevated
+  (Administrator) windows and UAC secure-desktop prompts, and the lock screen
+  cannot be captured or controlled.
+- **Linux**: X11 only (XTEST); Wayland is not supported.
+
 The client agent also opens a WebSocket to `/audit_ready/actions/ws`. The
 server pushes interactive actions to the agent as soon as they are created;
 the agent shows them in the dashboard's **Pending** tab. Results are sent back
