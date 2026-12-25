@@ -183,8 +183,27 @@ impl Input {
     }
 }
 
+#[cfg(test)]
+static INPUT_EVENTS_RECEIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of RDP keyboard/mouse callbacks delivered to the platform input
+/// handler during this test process. Used by the end-to-end desktop test to
+/// prove browser input reaches the agent's input layer without requiring the
+/// OS-level Accessibility permission to already be granted.
+#[cfg(test)]
+pub(crate) fn input_events_received() -> u64 {
+    INPUT_EVENTS_RECEIVED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(test)]
+fn record_input_event() {
+    INPUT_EVENTS_RECEIVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 impl RdpServerInputHandler for Input {
     fn keyboard(&mut self, event: KeyboardEvent) {
+        #[cfg(test)]
+        record_input_event();
         match event {
             KeyboardEvent::Pressed { code, extended, .. } => {
                 if let Some(keycode) = scancode_to_keycode(code, extended) {
@@ -213,6 +232,8 @@ impl RdpServerInputHandler for Input {
     }
 
     fn mouse(&mut self, event: MouseEvent) {
+        #[cfg(test)]
+        record_input_event();
         match event {
             MouseEvent::Move { x, y } => self.send_move(x, y),
             MouseEvent::Button {

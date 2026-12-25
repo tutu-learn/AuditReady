@@ -30,6 +30,17 @@ tracing-subscriber = "0.3"
 ureq = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
+# The end-to-end desktop test in `tunnel::desktop` runs an IronRDP connector
+# client against the real agent desktop session and broker-style framing.
+[dev-dependencies]
+base64 = "0.22"
+ironrdp-async = "0.14.0"
+ironrdp-connector = "0.14.0"
+ironrdp-core = "0.3"
+ironrdp-futures = "0.12.0"
+ironrdp-pdu = "0.12.0"
+ironrdp-tokio = "0.14.0"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

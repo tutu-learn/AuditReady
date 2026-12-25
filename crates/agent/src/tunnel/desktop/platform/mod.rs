@@ -6,6 +6,8 @@ pub(crate) use common::CaptureDisplay as Display;
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use macos::input_events_received;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{start, Input};
 

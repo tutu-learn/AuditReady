@@ -503,4 +503,353 @@ mod tests {
             other => panic!("expected ChannelClose, got {other:?}"),
         }
     }
+
+    #[cfg(target_os = "macos")]
+    struct DummyNet;
+
+    #[cfg(target_os = "macos")]
+    impl ironrdp_async::NetworkClient for DummyNet {
+        fn send(
+            &mut self,
+            _req: &ironrdp_connector::sspi::generator::NetworkRequest,
+        ) -> impl std::future::Future<Output = ironrdp_connector::ConnectorResult<Vec<u8>>>
+        {
+            async { Err(ironrdp_connector::general_err!("no network in test")) }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(deprecated)]
+    fn test_rdp_config() -> ironrdp_connector::Config {
+        ironrdp_connector::Config {
+            credentials: ironrdp_connector::Credentials::UsernamePassword {
+                username: "auditready".to_string(),
+                password: "auditready".to_string(),
+            },
+            domain: None,
+            enable_tls: false,
+            enable_credssp: false,
+            enable_standard_rdp_security: true,
+            keyboard_type: ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
+            keyboard_subtype: 0,
+            keyboard_layout: 0,
+            keyboard_functional_keys_count: 12,
+            connection_type: ironrdp_pdu::gcc::ConnectionType::Lan,
+            ime_file_name: String::new(),
+            dig_product_id: String::new(),
+            desktop_size: ironrdp_connector::DesktopSize {
+                width: 1280,
+                height: 720,
+            },
+            monitor_layout: None,
+            bitmap: Some(ironrdp_connector::BitmapConfig {
+                color_depth: 16,
+                lossy_compression: true,
+                codecs: ironrdp_pdu::rdp::capability_sets::BitmapCodecs(Vec::new()),
+                drawing_orders: false,
+            }),
+            client_build: 0,
+            client_name: "auditready-e2e".to_string(),
+            client_dir: "C:\\Windows\\System32\\mstscax.dll".to_string(),
+            platform: ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNSPECIFIED,
+            compression_type: None,
+            enable_server_pointer: true,
+            autologon: false,
+            enable_audio_playback: false,
+            redirect_multiple_audio_devices: false,
+            dynamic_time_zone: None,
+            enable_audio_capture: false,
+            audio_playback_mode: None,
+            request_data: None,
+            pointer_software_rendering: false,
+            multitransport_flags: None,
+            support_dyn_vc_gfx_protocol: false,
+            rdp_version: ironrdp_pdu::gcc::RdpVersion::V5_PLUS,
+            performance_flags: Default::default(),
+            desktop_scale_factor: 0,
+            desktop_physical_size: None,
+            desktop_orientation: None,
+            device_scale_factor: None,
+            monitor_extended_layout: None,
+            relative_mouse_input: false,
+            hardware_id: None,
+            license_cache: None,
+            timezone_info: Default::default(),
+            alternate_shell: String::new(),
+            work_dir: String::new(),
+            remote_application_mode: false,
+            rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::SUPPORTED,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_tpkt_from(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
+        if buf.len() < 4 {
+            return None;
+        }
+        let total = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        if total < 4 || buf.len() < total {
+            return None;
+        }
+        let frame = buf[..total].to_vec();
+        buf.drain(..total);
+        Some(frame)
+    }
+
+    /// Drives the real agent `desktop::spawn` path (real macOS capture thread,
+    /// embedded IronRDP server and input handler) against an IronRDP connector
+    /// client through broker-style base64 `ChannelData` JSON framing.
+    ///
+    /// Ignored by default because it needs a live macOS GUI session with
+    /// Screen Recording permission. Run with:
+    /// `cargo test -p auditready desktop_spawn_end_to_end -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a live macOS desktop session with Screen Recording permission"]
+    fn desktop_spawn_end_to_end_over_broker_framing() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use ironrdp_connector::{ClientConnector, Sequence as _};
+        use ironrdp_core::WriteBuf;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        rt.block_on(local.run_until(async {
+            let channel_id = ChannelId::new();
+            let (broker_tx, mut broker_rx) = mpsc::channel::<TunnelMessage>(256);
+            let channels: Arc<DashMap<ChannelId, ChannelHandle>> = Arc::new(DashMap::new());
+            let input_events_before = platform::input_events_received();
+
+            // Same path as an agent-mode session once reference sees DesktopOpen.
+            spawn(
+                channel_id,
+                Some("E2E test".to_string()),
+                broker_tx,
+                channels.clone(),
+                false,
+            )
+            .expect("spawn desktop session");
+
+            // Fake broker/browser transport. Client writes are encoded exactly
+            // like broker -> agent ChannelData JSON and decoded by the agent's
+            // real protocol; agent messages are serialized to JSON and
+            // base64-decoded like the broker does before reaching the browser.
+            let (mut client_stream, mut broker_stream) = tokio::io::duplex(256 * 1024);
+            let bridge_channels = channels.clone();
+            let bridge = tokio::task::spawn_local(async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                let mut display_chunks = 0usize;
+                loop {
+                    tokio::select! {
+                        read = broker_stream.read(&mut buf) => {
+                            let n = match read {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            let bytes = buf[..n].to_vec();
+                            let wire = format!(
+                                r#"{{"type":"channel_data","channel_id":"{}","data":"{}"}}"#,
+                                channel_id.0,
+                                STANDARD.encode(&bytes)
+                            );
+                            let parsed: TunnelMessage = serde_json::from_str(&wire)
+                                .expect("agent decodes broker ChannelData JSON");
+                            let TunnelMessage::ChannelData { channel_id: id, data } = parsed else {
+                                panic!("expected ChannelData, got {parsed:?}");
+                            };
+                            assert_eq!(id, channel_id);
+                            assert_eq!(data, bytes);
+                            let entry = bridge_channels
+                                .get(&channel_id)
+                                .expect("desktop channel exists");
+                            let ChannelHandle::Desktop(handle) = entry.value() else {
+                                panic!("expected desktop handle");
+                            };
+                            handle.send(data);
+                        }
+                        msg = broker_rx.recv() => {
+                            match msg {
+                                Some(TunnelMessage::ChannelData { channel_id: id, data }) => {
+                                    assert_eq!(id, channel_id);
+                                    let wire = serde_json::to_string(
+                                        &TunnelMessage::ChannelData { channel_id: id, data },
+                                    )
+                                    .unwrap();
+                                    let value: serde_json::Value =
+                                        serde_json::from_str(&wire).unwrap();
+                                    assert_eq!(value["type"], "channel_data");
+                                    let decoded = STANDARD
+                                        .decode(value["data"].as_str().unwrap())
+                                        .unwrap();
+                                    display_chunks += decoded.len();
+                                    if broker_stream.write_all(&decoded).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(TunnelMessage::ChannelClose { .. }) | None => break,
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                }
+                display_chunks
+            });
+
+            let mut connector = ClientConnector::new(
+                test_rdp_config(),
+                std::net::SocketAddr::from(([127, 0, 0, 1], 3389)),
+            );
+            let mut buf = WriteBuf::new();
+            connector.step_no_input(&mut buf).unwrap();
+            client_stream.write_all(buf.filled()).await.unwrap();
+            client_stream.flush().await.unwrap();
+
+            // Read X.224 Connection Confirm (TPKT framing).
+            let mut raw = Vec::new();
+            let confirm = loop {
+                if let Some(frame) = read_tpkt_from(&mut raw) {
+                    break frame;
+                }
+                let mut chunk = [0u8; 1024];
+                let n =
+                    tokio::time::timeout(Duration::from_secs(10), client_stream.read(&mut chunk))
+                        .await
+                        .expect("timed out waiting for X.224 confirm")
+                        .expect("read X.224 confirm");
+                assert!(n > 0, "stream closed before X.224 confirm");
+                raw.extend_from_slice(&chunk[..n]);
+            };
+            assert_eq!(&confirm[..2], &[0x03, 0x00], "not a TPKT frame");
+            eprintln!("E2E X.224 confirm len={}", confirm.len());
+
+            let mut buf = WriteBuf::new();
+            connector.step(&confirm, None, &mut buf).unwrap();
+            assert!(matches!(
+                connector.state,
+                ironrdp_connector::ClientConnectorState::EnhancedSecurityUpgrade { .. }
+            ));
+
+            let mut framed = ironrdp_tokio::LocalTokioFramed::new(client_stream);
+            let should_upgrade = ironrdp_futures::skip_connect_begin(&mut connector);
+            let upgraded = ironrdp_futures::mark_as_upgraded(should_upgrade, &mut connector);
+            let mut net = DummyNet;
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(20),
+                ironrdp_futures::connect_finalize(
+                    upgraded,
+                    connector,
+                    &mut framed,
+                    &mut net,
+                    ironrdp_connector::ServerName::from("test"),
+                    Vec::new(),
+                    None,
+                ),
+            )
+            .await
+            .expect("timed out connecting")
+            .expect("RDP connect_finalize failed");
+            let connected = outcome.into_connected().expect("connected");
+            assert!(
+                connected.desktop_size.width > 0 && connected.desktop_size.height > 0,
+                "invalid desktop size {:?}",
+                connected.desktop_size
+            );
+            eprintln!(
+                "E2E connected: desktop={}x{}",
+                connected.desktop_size.width, connected.desktop_size.height
+            );
+
+            // Read live display updates streamed from the real capture thread.
+            let mut display_bytes = 0usize;
+            {
+                let (stream, leftover) = framed.get_inner_mut();
+                display_bytes += leftover.len();
+                let mut chunk = [0u8; 8192];
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while display_bytes < 100_000 {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => display_bytes += n,
+                        Ok(Err(e)) => panic!("display read failed: {e}"),
+                        Err(_) => break,
+                    }
+                }
+            }
+            assert!(
+                display_bytes >= 100_000,
+                "expected live display updates over base64 ChannelData, got {display_bytes} bytes"
+            );
+            eprintln!("E2E display updates received: {display_bytes} bytes");
+
+            // Send FastPath keyboard press/release and mouse move like the browser.
+            {
+                use ironrdp_pdu::input::fast_path::{
+                    FastPathInput, FastPathInputEvent, KeyboardFlags,
+                };
+                use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
+                let events = vec![
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1E),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1E),
+                    FastPathInputEvent::MouseEvent(MousePdu {
+                        flags: PointerFlags::MOVE,
+                        number_of_wheel_rotation_units: 0,
+                        x_position: 300,
+                        y_position: 200,
+                    }),
+                ];
+                let input = FastPathInput::new(events).unwrap();
+                let bytes = ironrdp_core::encode_vec(&input).unwrap();
+                let (stream, _) = framed.get_inner_mut();
+                stream.write_all(&bytes).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let received = platform::input_events_received();
+                if received >= input_events_before + 3 {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!(
+                        "platform input handler received {} of 3 events",
+                        received - input_events_before
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            eprintln!(
+                "E2E input events reached platform input handler: {}",
+                platform::input_events_received() - input_events_before
+            );
+
+            // Tear the session down cleanly and make sure the agent closes the channel.
+            {
+                let entry = channels.get(&channel_id).expect("desktop channel exists");
+                let ChannelHandle::Desktop(handle) = entry.value() else {
+                    panic!("expected desktop handle");
+                };
+                handle.close();
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while channels.contains_key(&channel_id) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            bridge.abort();
+            assert!(
+                !channels.contains_key(&channel_id),
+                "desktop session did not tear down"
+            );
+            Ok::<(), anyhow::Error>(())
+        }))
+        .unwrap();
+    }
 }
