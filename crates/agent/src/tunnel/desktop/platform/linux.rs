@@ -549,14 +549,39 @@ impl Keymap {
 }
 
 fn input_worker(rx: Receiver<InputCmd>) {
-    let keymap = match Keymap::connect() {
-        Ok(keymap) => keymap,
-        Err(e) => {
-            tracing::warn!("failed to initialize Linux input injection: {e}");
-            return;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+
+    // X11 may not be ready yet when the client-mode agent starts at login, or
+    // DISPLAY/XAUTHORITY may become usable slightly later. Keep the worker
+    // alive and retry instead of discarding all later input events.
+    let mut keymap: Option<Keymap> = None;
+    let mut last_warn: Option<Instant> = None;
+
+    loop {
+        if keymap.is_none() {
+            match Keymap::connect() {
+                Ok(value) => {
+                    tracing::info!("Linux input injection ready");
+                    keymap = Some(value);
+                }
+                Err(e) => {
+                    if last_warn.map_or(true, |at| at.elapsed() >= Duration::from_secs(30)) {
+                        tracing::warn!(
+                            "Linux input injection unavailable; check DISPLAY/XAUTHORITY and the XTEST extension: {e}"
+                        );
+                        last_warn = Some(Instant::now());
+                    }
+                    match rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
         }
-    };
-    while let Ok(cmd) = rx.recv() {
+
+        let Ok(cmd) = rx.recv() else { break };
+        let keymap = keymap.as_ref().expect("initialized above");
         let result = match cmd {
             InputCmd::Key { keycode, pressed } => keymap.key_event(keycode, pressed),
             InputCmd::Text(c) => keymap.type_char(c),

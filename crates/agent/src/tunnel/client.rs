@@ -41,6 +41,7 @@ pub struct TunnelClient {
     shell: Option<String>,
     cwd: Option<String>,
     requires_consent: bool,
+    interactive: bool,
 }
 
 pub(super) enum ChannelHandle {
@@ -77,6 +78,7 @@ impl TunnelClient {
         shell: Option<String>,
         cwd: Option<String>,
         requires_consent: bool,
+        interactive: bool,
     ) -> Self {
         Self {
             broker_url,
@@ -84,6 +86,7 @@ impl TunnelClient {
             shell,
             cwd,
             requires_consent,
+            interactive,
         }
     }
 
@@ -120,6 +123,7 @@ impl TunnelClient {
         let hello = TunnelMessage::AgentHello {
             agent_id: None,
             token: self.token.clone(),
+            interactive: self.interactive,
         };
         ws.send(Message::Text(serde_json::to_string(&hello)?))
             .await?;
@@ -352,7 +356,8 @@ impl TunnelClient {
                 if !is_valid_channel_id(&channel_id) {
                     tracing::warn!("rejecting DesktopOpen with invalid channel id");
                     let _ = broker_tx
-                        .send(TunnelMessage::Error {
+                        .send(TunnelMessage::DesktopError {
+                            channel_id,
                             message: "invalid channel id".to_string(),
                         })
                         .await;
@@ -361,7 +366,8 @@ impl TunnelClient {
                 if channels.contains_key(&channel_id) {
                     tracing::warn!(channel_id = %channel_id.0, "rejecting DesktopOpen for existing channel");
                     let _ = broker_tx
-                        .send(TunnelMessage::Error {
+                        .send(TunnelMessage::DesktopError {
+                            channel_id,
                             message: "channel id already exists".to_string(),
                         })
                         .await;
@@ -370,7 +376,8 @@ impl TunnelClient {
                 if channels.len() >= MAX_CHANNELS {
                     tracing::warn!("rejecting DesktopOpen: channel limit reached");
                     let _ = broker_tx
-                        .send(TunnelMessage::Error {
+                        .send(TunnelMessage::DesktopError {
+                            channel_id,
                             message: "channel limit reached".to_string(),
                         })
                         .await;
@@ -386,16 +393,17 @@ impl TunnelClient {
                 ) {
                     tracing::error!(channel_id = %channel_id.0, "failed to open desktop channel: {}", e);
                     let _ = broker_tx
-                        .send(TunnelMessage::Error {
+                        .send(TunnelMessage::DesktopError {
+                            channel_id,
                             message: format!("failed to open desktop channel: {}", e),
                         })
                         .await;
                 }
             }
-            TunnelMessage::DesktopConsent { .. } => {
-                // Broker -> agent consent messages are not used; consent is
+            TunnelMessage::DesktopConsent { .. } | TunnelMessage::DesktopError { .. } => {
+                // Broker -> agent consent/error messages are not used; both are
                 // reported by the agent. Drop defensively.
-                tracing::warn!("dropping DesktopConsent from broker");
+                tracing::warn!("dropping agent-to-broker desktop message from broker");
             }
             TunnelMessage::Error { message } => {
                 tracing::error!("broker error: {}", message);
@@ -465,8 +473,9 @@ pub async fn run(
     shell: Option<String>,
     cwd: Option<String>,
     requires_consent: bool,
+    interactive: bool,
 ) {
-    let client = TunnelClient::new(broker_url, token, shell, cwd, requires_consent);
+    let client = TunnelClient::new(broker_url, token, shell, cwd, requires_consent, interactive);
     client.run().await;
 }
 
@@ -479,6 +488,7 @@ mod tests {
         let msg = TunnelMessage::AgentHello {
             agent_id: None,
             token: "x".to_string(),
+            interactive: false,
         };
         assert!(!is_allowed_from_broker(&msg));
     }
@@ -518,6 +528,7 @@ mod tests {
             None,
             None,
             false,
+            false,
         );
         let (broker_tx, mut broker_rx) = mpsc::channel(8);
         let channels: Arc<DashMap<ChannelId, ChannelHandle>> = Arc::new(DashMap::new());
@@ -546,6 +557,7 @@ mod tests {
             "token".to_string(),
             None,
             None,
+            false,
             false,
         );
         let (broker_tx, _broker_rx) = mpsc::channel(8);

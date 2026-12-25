@@ -121,6 +121,24 @@ The installer will:
 - Prompt for the backend domain and agent token, and write the configuration
   to `/etc/auditready/appsettings.json` (mode `600`).
 - Create, load, and start the `com.auditready.agent` LaunchDaemon as root.
+- Register and start the per-user `com.auditready.client` LaunchAgent in the
+  logged-in user's GUI session. This process is also required for remote
+  desktop support, because it can capture the user's screen and show the local
+  consent prompt.
+
+#### Remote desktop permissions (macOS)
+
+Remote desktop support runs through the per-user client agent. On the client
+Mac, grant `${INSTALL_DIR}/auditready` (normally
+`/usr/local/bin/auditready`) both permissions under **System Settings →
+Privacy & Security**:
+
+- **Screen Recording** — required to capture the remote screen. Without it a
+  remote desktop request fails immediately instead of showing a black screen.
+- **Accessibility** — required to inject remote keyboard and mouse input and
+  to capture paste (`Cmd+V`) events. The agent keeps retrying in the background,
+  so input starts working as soon as the permission is enabled, even during an
+  open session.
 
 #### Install with client mode
 
@@ -146,9 +164,12 @@ the LaunchAgent in `~/Library/LaunchAgents`:
 DOMAIN=api.example.com TOKEN=abc123 MODE=client ./install-macos.sh
 ```
 
-Paste capture (Cmd+V) requires the Accessibility permission granted to
-`/usr/local/bin/auditready` under **System Settings → Privacy & Security →
-Accessibility**. Without it, only copy events are reported.
+Remote desktop support, paste capture (Cmd+V), and Accessibility input need
+the client agent above. Grant `/usr/local/bin/auditready` **Screen Recording**
+and **Accessibility** under **System Settings → Privacy & Security**. Without
+Screen Recording, remote desktop requests fail with a permissions error;
+without Accessibility, remote input and paste capture stay disabled (copy
+events are still reported).
 
 For non-interactive / automated installs, pass the values as environment
 variables:
@@ -361,8 +382,13 @@ Install client mode alongside the regular agent:
 
 - Windows: `.\install-windows.ps1 -Domain api.example.com -Token abc123 -ClientMode`
   registers the per-user `AuditReady-Client` scheduled task (runs at each user
-  logon). To add client mode to an **existing** install without reinstalling,
-  run from an elevated PowerShell window:
+  logon). The per-user client-mode agent is required for remote desktop
+  support; an existing install can add it without reinstalling by running
+  `enable-client-mode-windows.ps1` as Administrator. Remote desktop also
+  requires the logged-in user to keep the session unlocked and to allow any
+  Windows privacy prompts raised for screen capture/input. To add client mode
+  to an **existing** install without reinstalling, run from an elevated
+  PowerShell window:
 
   ```powershell
   Invoke-WebRequest `
@@ -397,11 +423,13 @@ Install client mode alongside the regular agent:
     -OutFile update-client-windows.ps1
   .\update-client-windows.ps1 -RegisterWatchdog
   ```
-- macOS: `sudo MODE=client ./install-macos.sh` additionally installs the
-  `com.auditready.client` LaunchAgent. On macOS, **paste** capture requires
-  the Accessibility permission granted to the `auditready` binary (System
-  Settings → Privacy & Security → Accessibility); without it the agent logs a
-  warning once and reports copy events only.
+- macOS: `sudo ./install-macos.sh` installs the root daemon and the
+  `com.auditready.client` LaunchAgent in the logged-in user's GUI session.
+  Remote desktop support requires the client agent plus **Screen Recording**
+  and **Accessibility** permission for the `auditready` binary (System
+  Settings → Privacy & Security). The same applies to
+  `sudo MODE=client ./install-macos.sh`. Without Accessibility, remote input
+  and paste capture are disabled while copy events are still reported.
 
 The client agent also opens a WebSocket to `/audit_ready/actions/ws`. The
 server pushes interactive actions to the agent as soon as they are created;

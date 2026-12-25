@@ -46,6 +46,11 @@ pub enum TunnelMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         agent_id: Option<AgentId>,
         token: String,
+        /// True for the interactive per-user client-mode process. The broker
+        /// routes remote desktop sessions to this connection because it runs
+        /// inside the logged-in user's desktop session.
+        #[serde(default)]
+        interactive: bool,
     },
     /// Sent by the broker in response to `AgentHello`.
     BrokerHello {
@@ -89,6 +94,13 @@ pub enum TunnelMessage {
         pending: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+    /// Agent → broker: a desktop channel failed to start or continue. Carries
+    /// the channel id so the broker can fail the waiting browser immediately
+    /// instead of timing out.
+    DesktopError {
+        channel_id: ChannelId,
+        message: String,
     },
     /// Generic error message.
     Error { message: String },
@@ -136,10 +148,37 @@ mod tests {
     }
 
     #[test]
+    fn channel_data_wire_format_matches_broker_protocol() {
+        let channel_id = ChannelId::new();
+        let msg = TunnelMessage::ChannelData {
+            channel_id,
+            data: b"hello".to_vec(),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["type"], "channel_data");
+        assert_eq!(value["channel_id"], channel_id.0.to_string());
+        assert_eq!(value["data"], "aGVsbG8=");
+        assert_eq!(value.as_object().unwrap().len(), 3);
+
+        let desktop_error = TunnelMessage::DesktopError {
+            channel_id,
+            message: "capture failed".into(),
+        };
+        let json = serde_json::to_string(&desktop_error).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["type"], "desktop_error");
+        assert_eq!(value["channel_id"], channel_id.0.to_string());
+        assert_eq!(value["message"], "capture failed");
+        assert_eq!(value.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
     fn agent_hello_serializes_with_type_tag() {
         let msg = TunnelMessage::AgentHello {
             agent_id: Some(AgentId::new()),
             token: "secret".to_string(),
+            interactive: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(json.contains("\"type\":\"agent_hello\""), "{json}");
@@ -150,6 +189,7 @@ mod tests {
         let msg = TunnelMessage::AgentHello {
             agent_id: None,
             token: "secret".to_string(),
+            interactive: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert!(!json.contains("agent_id"), "{json}");

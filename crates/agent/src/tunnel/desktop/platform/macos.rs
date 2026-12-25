@@ -11,6 +11,35 @@ use xcap::Monitor;
 
 use super::common::{self, Frame, ScrollAccumulator, UnicodePending};
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+/// macOS gates screen capture behind the Screen Recording privacy permission.
+/// Without it xcap may return black frames or fail, which looks like a broken
+/// remote desktop session. Check up front and trigger the system prompt once.
+fn check_screen_recording_permission() -> Result<(), String> {
+    // SAFETY: both functions take no arguments and are safe to call from any
+    // thread; they only query/request the current process's TCC permission.
+    if unsafe { CGPreflightScreenCaptureAccess() } {
+        return Ok(());
+    }
+    let granted_now = unsafe { CGRequestScreenCaptureAccess() };
+    if granted_now {
+        return Ok(());
+    }
+    tracing::warn!(
+        "macOS Screen Recording permission is not granted; remote desktop cannot capture the screen"
+    );
+    Err(
+        "Screen Recording permission is required for remote desktop. Grant it to AuditReady in \
+         System Settings > Privacy & Security > Screen Recording, then retry the remote session."
+            .to_string(),
+    )
+}
+
 pub(crate) struct Input {
     tx: Sender<InputCmd>,
     geometry: InputGeometry,
@@ -29,6 +58,8 @@ enum InputCmd {
 }
 
 pub(crate) fn start() -> Result<(super::Display, Input), String> {
+    check_screen_recording_permission()?;
+
     let mut monitors = Monitor::all().map_err(|e| format!("failed to enumerate monitors: {e}"))?;
     if monitors.is_empty() {
         return Err("no monitor found".to_string());
@@ -233,19 +264,48 @@ impl RdpServerInputHandler for Input {
 }
 
 fn input_worker(rx: Receiver<InputCmd>) {
-    let settings = Settings {
-        open_prompt_to_get_permissions: false,
-        ..Settings::default()
-    };
-    let mut enigo = match Enigo::new(&settings) {
-        Ok(enigo) => enigo,
-        Err(e) => {
-            tracing::warn!("failed to initialize macOS input injection: {e}");
-            return;
-        }
-    };
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
 
-    while let Ok(cmd) = rx.recv() {
+    // Input injection needs the Accessibility permission. Ask for it once and
+    // keep retrying in the background: the user can grant it in System
+    // Settings while the session is already showing the screen, and input
+    // starts working as soon as macOS starts trusting this process.
+    let mut enigo: Option<Enigo> = None;
+    let mut prompt = true;
+    let mut last_warn: Option<Instant> = None;
+
+    loop {
+        if enigo.is_none() {
+            let settings = Settings {
+                open_prompt_to_get_permissions: prompt,
+                ..Settings::default()
+            };
+            prompt = false;
+            match Enigo::new(&settings) {
+                Ok(value) => {
+                    tracing::info!("macOS input injection ready");
+                    enigo = Some(value);
+                }
+                Err(e) => {
+                    if last_warn.map_or(true, |at| at.elapsed() >= Duration::from_secs(30)) {
+                        tracing::warn!(
+                            "macOS input injection unavailable; grant Accessibility permission to AuditReady in System Settings > Privacy & Security > Accessibility: {e}"
+                        );
+                        last_warn = Some(Instant::now());
+                    }
+                    // Drop input while unavailable instead of replaying stale
+                    // mouse moves later; wake up periodically to retry.
+                    match rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        }
+
+        let Ok(cmd) = rx.recv() else { break };
+        let enigo = enigo.as_mut().expect("initialized above");
         let result = match cmd {
             InputCmd::Key { keycode, pressed } => enigo.raw(
                 keycode,

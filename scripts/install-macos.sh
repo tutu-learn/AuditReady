@@ -258,99 +258,94 @@ fi
 # Client mode runs as a per-user instance: clipboard and frontmost-app access
 # require the user's GUI session, which the root LaunchDaemon cannot do.
 # LaunchAgents run inside the GUI session of the logged-in user.
+#
+# Remote desktop support is always served by this per-user process because it
+# runs in the logged-in desktop session and can show the local consent prompt.
+# It is installed for system installs too (not only MODE=client) so a standard
+# `sudo ./install-macos.sh` does not leave the host without a desktop-capable
+# tunnel agent.
 
-if [ "$MODE" = "client" ]; then
-    CLIENT_LOG="${CONFIG_DIR}/auditready-client.log"
-    mkdir -p "$(dirname "$CLIENT_PLIST_PATH")"
-    cat > "$CLIENT_PLIST_PATH" <<EOF
+CLIENT_LOG="${CONFIG_DIR}/auditready-client.log"
+mkdir -p "$(dirname "$CLIENT_PLIST_PATH")"
+cat > "$CLIENT_PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key>
-    <string>${CLIENT_PLIST_LABEL}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>${INSTALL_DIR}/auditready</string>
-        <string>--config</string>
-        <string>${CONFIG_FILE}</string>
-        <string>--mode</string>
-        <string>client</string>
-    </array>
-    <key>WorkingDirectory</key>
-    <string>${CONFIG_DIR}</string>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>${CLIENT_LOG}</string>
-    <key>StandardErrorPath</key>
-    <string>${CLIENT_LOG}</string>
+<key>Label</key>
+<string>${CLIENT_PLIST_LABEL}</string>
+<key>ProgramArguments</key>
+<array>
+    <string>${INSTALL_DIR}/auditready</string>
+    <string>--config</string>
+    <string>${CONFIG_FILE}</string>
+    <string>--mode</string>
+    <string>client</string>
+</array>
+<key>WorkingDirectory</key>
+<string>${CONFIG_DIR}</string>
+<key>RunAtLoad</key>
+<true/>
+<key>KeepAlive</key>
+<true/>
+<key>StandardOutPath</key>
+<string>${CLIENT_LOG}</string>
+<key>StandardErrorPath</key>
+<string>${CLIENT_LOG}</string>
 </dict>
 </plist>
 EOF
-    chmod 644 "$CLIENT_PLIST_PATH"
-    echo "Created LaunchAgent at ${CLIENT_PLIST_PATH}"
+chmod 644 "$CLIENT_PLIST_PATH"
+echo "Created LaunchAgent at ${CLIENT_PLIST_PATH}"
 
-    if [ "$PER_USER" = "1" ]; then
-        touch "$CLIENT_LOG"
-        chmod 600 "$CLIENT_LOG"
-        CLIENT_USER=$(id -un)
-        CLIENT_UID=$(id -u)
-    else
-        # The client runs as the logged-in user, not root, so it cannot read the
-        # root-only config or create its log in the root-owned config dir. Make
-        # both staff-accessible, or the client exits immediately with EACCES.
-        # Note: this makes the agent token readable by any admin (staff) user.
-        chgrp staff "$CONFIG_FILE"
-        chmod 640 "$CONFIG_FILE"
-        touch "$CLIENT_LOG"
-        chgrp staff "$CLIENT_LOG"
-        chmod 664 "$CLIENT_LOG"
-
-        # Load it into the currently logged-in user's GUI session, if any.
-        CLIENT_USER=$(stat -f '%Su' /dev/console 2>/dev/null || true)
-        case "$CLIENT_USER" in
-            "" | root | loginwindow) CLIENT_USER="" ;;
-        esac
-        CLIENT_UID=""
-        if [ -n "$CLIENT_USER" ]; then
-            CLIENT_UID=$(id -u "$CLIENT_USER")
-        fi
-    fi
-
-    if [ -n "${CLIENT_UID:-}" ]; then
-        launchctl bootstrap "gui/${CLIENT_UID}" "$CLIENT_PLIST_PATH" 2>/dev/null || true
-        launchctl enable "gui/${CLIENT_UID}/${CLIENT_PLIST_LABEL}" 2>/dev/null || true
-        launchctl kickstart -k "gui/${CLIENT_UID}/${CLIENT_PLIST_LABEL}" 2>/dev/null || true
-        echo "Started client agent for user ${CLIENT_USER}"
-    else
-        echo "No user logged in; the client agent will start at next login."
-    fi
-
-    echo ""
-    echo "NOTE: paste capture (Cmd+V) requires the Accessibility permission."
-    echo "  Grant it to ${INSTALL_DIR}/auditready under"
-    echo "  System Settings > Privacy & Security > Accessibility."
-    echo "  Without it, only clipboard copy events are reported."
-    echo ""
-    echo "A tray icon should appear in the menu bar for the logged-in user;"
-    echo "click it to open the stats dashboard. A connection-lost popup shows"
-    echo "if the backend is unreachable for 10 continuous minutes."
-fi
-
-# A re-run without MODE=client leaves a previously installed client
-# LaunchAgent in place, but the config write above reset it to root-only —
-# restore the staff-readable permissions or the client agent dies with EACCES.
-if [ "$PER_USER" = "0" ] && [ "$MODE" != "client" ] && [ -f "$CLIENT_PLIST_PATH" ]; then
+if [ "$PER_USER" = "1" ]; then
+    touch "$CLIENT_LOG"
+    chmod 600 "$CLIENT_LOG"
+    CLIENT_USER=$(id -un)
+    CLIENT_UID=$(id -u)
+else
+    # The client runs as the logged-in user, not root, so it cannot read the
+    # root-only config or create its log in the root-owned config dir. Make
+    # both staff-accessible, or the client exits immediately with EACCES.
+    # Note: this makes the agent token readable by any admin (staff) user.
     chgrp staff "$CONFIG_FILE"
     chmod 640 "$CONFIG_FILE"
-    touch "${CONFIG_DIR}/auditready-client.log"
-    chgrp staff "${CONFIG_DIR}/auditready-client.log"
-    chmod 664 "${CONFIG_DIR}/auditready-client.log"
-    echo "Existing client-mode install detected; kept config and client log staff-accessible."
+    touch "$CLIENT_LOG"
+    chgrp staff "$CLIENT_LOG"
+    chmod 664 "$CLIENT_LOG"
+
+    # Load it into the currently logged-in user's GUI session, if any.
+    CLIENT_USER=$(stat -f '%Su' /dev/console 2>/dev/null || true)
+    case "$CLIENT_USER" in
+        "" | root | loginwindow) CLIENT_USER="" ;;
+    esac
+    CLIENT_UID=""
+    if [ -n "$CLIENT_USER" ]; then
+        CLIENT_UID=$(id -u "$CLIENT_USER")
+    fi
 fi
+
+if [ -n "${CLIENT_UID:-}" ]; then
+    launchctl bootstrap "gui/${CLIENT_UID}" "$CLIENT_PLIST_PATH" 2>/dev/null || true
+    launchctl enable "gui/${CLIENT_UID}/${CLIENT_PLIST_LABEL}" 2>/dev/null || true
+    launchctl kickstart -k "gui/${CLIENT_UID}/${CLIENT_PLIST_LABEL}" 2>/dev/null || true
+    echo "Started client agent for user ${CLIENT_USER}"
+else
+    echo "No user logged in; the client agent will start at next login."
+fi
+
+echo ""
+echo "Permissions for the client agent (${INSTALL_DIR}/auditready):"
+echo "  Remote desktop screen capture and paste capture (Cmd+V) require"
+echo "  Screen Recording and Accessibility under"
+echo "  System Settings > Privacy & Security."
+echo "  If macOS prompts for either permission, enable it for AuditReady."
+echo "  Without Accessibility, remote keyboard/mouse input and paste capture"
+echo "  stay disabled; without Screen Recording, remote desktop cannot start."
+echo ""
+echo "A tray icon should appear in the menu bar for the logged-in user;"
+echo "click it to open the stats dashboard. A connection-lost popup shows"
+echo "if the backend is unreachable for 10 continuous minutes."
 
 # ── Verify the root daemon is up ────────────────────────────────────────────
 
@@ -362,11 +357,14 @@ if [ "$PER_USER" = "1" ]; then
     echo "  Update:  ${INSTALL_DIR}/update-client-macos.sh"
 elif launchctl start "$PLIST_LABEL" 2>/dev/null; then
     echo ""
-    echo "AuditReady is installed and running as root."
-    echo "  Status:  sudo launchctl list ${PLIST_LABEL}"
-    echo "  Logs:    sudo tail -f ${CONFIG_DIR}/auditready.log"
-    echo "  Restart: sudo auditready-restart"
-    echo "  Update:  sudo auditready-update"
+    echo "AuditReady is installed and running as root, with the per-user client"
+    echo "agent installed for remote desktop support and client-mode features."
+    echo "  Status daemon: sudo launchctl list ${PLIST_LABEL}"
+    echo "  Status client: sudo launchctl list ${CLIENT_PLIST_LABEL}"
+    echo "  Logs:          sudo tail -f ${CONFIG_DIR}/auditready.log"
+    echo "  Client logs:   tail -f ${CONFIG_DIR}/auditready-client.log"
+    echo "  Restart:       sudo auditready-restart"
+    echo "  Update:        sudo auditready-update"
 else
     echo ""
     echo "AuditReady is installed but failed to start. Check the logs:"

@@ -178,6 +178,32 @@ async fn run_session(args: SessionArgs) {
         }
     }
 
+    // Prepare capture and input before telling the broker consent was granted.
+    // The broker sends the RDP handshake as soon as it sees the acceptance, so
+    // any capture/input startup failure must be reported here with a
+    // channel-scoped error instead of the old global Error message (which was
+    // dropped and made the browser wait for a timeout).
+    let start_result = match tokio::task::spawn_blocking(platform::start).await {
+        Ok(result) => result,
+        Err(e) => Err(format!("desktop platform task failed: {e}")),
+    };
+    let (display, input) = match start_result {
+        Ok(pair) => pair,
+        Err(e) => {
+            tracing::error!(channel_id = %channel_id.0, "failed to start desktop capture/input: {e}");
+            let _ = send_message(
+                &broker_tx,
+                TunnelMessage::DesktopError {
+                    channel_id,
+                    message: format!("failed to start desktop session: {e}"),
+                },
+            )
+            .await;
+            teardown(&channel_id, &channels, &broker_tx, &finished).await;
+            return;
+        }
+    };
+
     if send_message(
         &broker_tx,
         TunnelMessage::DesktopConsent {
@@ -195,31 +221,19 @@ async fn run_session(args: SessionArgs) {
     }
     tracing::info!(channel_id = %channel_id.0, "desktop consent granted");
 
-    let start_result = match tokio::task::spawn_blocking(platform::start).await {
-        Ok(result) => result,
-        Err(e) => Err(format!("desktop platform task failed: {e}")),
-    };
-    let (display, input) = match start_result {
-        Ok(pair) => pair,
+    match run_rdp_on_thread(channel_id, display, input, ctrl_rx, broker_tx.clone()).await {
+        Ok(()) => tracing::info!(channel_id = %channel_id.0, "desktop session ended"),
         Err(e) => {
-            tracing::error!(channel_id = %channel_id.0, "failed to start desktop capture/input: {e}");
+            tracing::info!(channel_id = %channel_id.0, "desktop session ended: {e}");
             let _ = send_message(
                 &broker_tx,
-                TunnelMessage::Error {
-                    message: format!("failed to start desktop session: {e}"),
+                TunnelMessage::DesktopError {
+                    channel_id,
+                    message: format!("desktop session failed: {e}"),
                 },
             )
             .await;
-            teardown(&channel_id, &channels, &broker_tx, &finished).await;
-            return;
         }
-    };
-
-    if let Err(e) = run_rdp_on_thread(channel_id, display, input, ctrl_rx, broker_tx.clone()).await
-    {
-        tracing::info!(channel_id = %channel_id.0, "desktop session ended: {e}");
-    } else {
-        tracing::info!(channel_id = %channel_id.0, "desktop session ended");
     }
 
     teardown(&channel_id, &channels, &broker_tx, &finished).await;
@@ -239,7 +253,9 @@ async fn wait_for_consent(
         .filter(|name| !name.trim().is_empty())
         .unwrap_or("An operator")
         .to_string();
-    let mut prompt = tokio::task::spawn_blocking(move || consent::prompt(&name));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let prompt_cancel = cancel.clone();
+    let mut prompt = tokio::task::spawn_blocking(move || consent::prompt(&name, &prompt_cancel));
     loop {
         tokio::select! {
             result = &mut prompt => {
@@ -258,7 +274,12 @@ async fn wait_for_consent(
             }
             msg = ctrl_rx.recv() => {
                 match msg {
-                    None | Some(DesktopControl::Close) => return ConsentOutcome::Cancelled,
+                    None | Some(DesktopControl::Close) => {
+                        // Kill the blocking dialog process promptly so it does
+                        // not stay on screen after the request is abandoned.
+                        cancel.store(true, Ordering::SeqCst);
+                        return ConsentOutcome::Cancelled;
+                    }
                     Some(DesktopControl::Data(_)) => continue,
                 }
             }

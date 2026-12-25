@@ -337,12 +337,18 @@ async fn async_setup(
         let tunnel_shell = settings.server.tunnel_shell.clone();
         let tunnel_cwd = settings.server.tunnel_cwd.clone();
         let requires_consent = mode == "client" && !is_privileged();
+        // The interactive client-mode process runs inside the logged-in user's
+        // desktop session. Root/service agents cannot capture the user's GUI or
+        // show the consent dialog, so remote desktop traffic is routed only to
+        // this class of connection.
+        let interactive = requires_consent;
         tokio::spawn(tunnel::run(
             broker_url,
             token.clone(),
             tunnel_shell,
             tunnel_cwd,
             requires_consent,
+            interactive,
         ));
     }
 

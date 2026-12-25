@@ -265,19 +265,41 @@ impl RdpServerInputHandler for Input {
 }
 
 fn input_worker(rx: Receiver<InputCmd>) {
-    let settings = Settings {
-        open_prompt_to_get_permissions: false,
-        ..Settings::default()
-    };
-    let mut enigo = match Enigo::new(&settings) {
-        Ok(enigo) => enigo,
-        Err(e) => {
-            tracing::warn!("failed to initialize Windows input injection: {e}");
-            return;
-        }
-    };
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
 
-    while let Ok(cmd) = rx.recv() {
+    // Enigo can fail transiently (for example while the desktop is locked or
+    // still switching sessions). Keep the worker alive and retry instead of
+    // discarding all later input events.
+    let mut enigo: Option<Enigo> = None;
+    let mut last_warn: Option<Instant> = None;
+
+    loop {
+        if enigo.is_none() {
+            let settings = Settings {
+                open_prompt_to_get_permissions: false,
+                ..Settings::default()
+            };
+            match Enigo::new(&settings) {
+                Ok(value) => {
+                    tracing::info!("Windows input injection ready");
+                    enigo = Some(value);
+                }
+                Err(e) => {
+                    if last_warn.map_or(true, |at| at.elapsed() >= Duration::from_secs(30)) {
+                        tracing::warn!("Windows input injection unavailable: {e}");
+                        last_warn = Some(Instant::now());
+                    }
+                    match rx.recv_timeout(Duration::from_secs(2)) {
+                        Ok(_) | Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        }
+
+        let Ok(cmd) = rx.recv() else { break };
+        let enigo = enigo.as_mut().expect("initialized above");
         let result = match cmd {
             InputCmd::Key { scan, pressed } => enigo.raw(
                 scan,
